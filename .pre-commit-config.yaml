@@ -1,0 +1,19 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.7.4
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+  - repo: local
+    hooks:
+      - id: secret-scan
+        name: MicroCraft Secret Scan
+        entry: python scripts/secret_scan.py
+        language: system
+        pass_filenames: false
+      - id: pii-guard
+        name: MicroCraft Zero-PII Guard
+        entry: python scripts/pii_guard.py
+        language: system
+        pass_filenames: false

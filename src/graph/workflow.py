@@ -1,0 +1,255 @@
+"""Compiled LangGraph StateGraph with AsyncSqliteSaver WAL persistence."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import aiosqlite
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command
+
+from contracts.schemas import OwnerDecision
+from src.config import Settings
+from src.graph.nodes import MicroCraftNodes
+from src.graph.state import MicroCraftState
+
+
+def _route_after_stt(state: MicroCraftState) -> str:
+    if state.get("clarification_needed"):
+        return "end_low_conf"
+    return "system1_triage"
+
+
+def _route_after_s1(state: MicroCraftState) -> str:
+    route = (state.get("policy_decision") or {}).get("route", "S2_EXTRACT_TO_ENGINE")
+    if route == "FAST_INQUIRY":
+        return "fast_inquiry"
+    if route == "CHITCHAT_REPLY":
+        return "chitchat"
+    if route == "OWNER_OPS":
+        return "owner_ops_aggregate"
+    if route == "OWNER_ESCALATE":
+        return "prepare_escalation"
+    return "system2_extract"
+
+
+def _route_after_extract(state: MicroCraftState) -> str:
+    if state.get("clarification_needed"):
+        return "end_clarify"
+    return "deterministic_engine"
+
+
+def _route_after_engine(state: MicroCraftState) -> str:
+    if state.get("clarification_needed"):
+        return "end_clarify"
+    return "dispatch_approval_card"
+
+
+def _route_after_hitl(state: MicroCraftState) -> str:
+    action = (state.get("owner_decision") or {}).get("action", "reject")
+    if action in {"approve", "edit"}:
+        return "execute_approved_writes"
+    return "handle_rejected"
+
+
+def build_state_graph(nodes: MicroCraftNodes) -> StateGraph:
+    """Construct MicroCraft's 3-path StateGraph with strictly split HITL nodes."""
+    builder = StateGraph(MicroCraftState)
+    builder.add_node("ingest_stt", nodes.ingest_stt_node)
+    builder.add_node("system1_triage", nodes.system1_triage_node)
+    builder.add_node("fast_inquiry", nodes.fast_inquiry_node)
+    builder.add_node("chitchat", nodes.chitchat_node)
+    builder.add_node("owner_ops_aggregate", nodes.owner_ops_aggregate_node)
+    builder.add_node("prepare_escalation", nodes.prepare_escalation_node)
+    builder.add_node("system2_extract", nodes.system2_extract_node)
+    builder.add_node("deterministic_engine", nodes.deterministic_engine_node)
+    builder.add_node("dispatch_approval_card", nodes.dispatch_approval_card_node)
+    builder.add_node("await_owner_decision", nodes.await_owner_decision_node)
+    builder.add_node("execute_approved_writes", nodes.execute_approved_writes_node)
+    builder.add_node("handle_rejected", nodes.handle_rejected_node)
+
+    builder.add_edge(START, "ingest_stt")
+    builder.add_conditional_edges(
+        "ingest_stt",
+        _route_after_stt,
+        {"end_low_conf": END, "system1_triage": "system1_triage"},
+    )
+    builder.add_conditional_edges(
+        "system1_triage",
+        _route_after_s1,
+        {
+            "fast_inquiry": "fast_inquiry",
+            "chitchat": "chitchat",
+            "owner_ops_aggregate": "owner_ops_aggregate",
+            "prepare_escalation": "prepare_escalation",
+            "system2_extract": "system2_extract",
+        },
+    )
+    builder.add_edge("fast_inquiry", END)
+    builder.add_edge("chitchat", END)
+    builder.add_edge("owner_ops_aggregate", "dispatch_approval_card")
+    builder.add_edge("prepare_escalation", "dispatch_approval_card")
+
+    builder.add_conditional_edges(
+        "system2_extract",
+        _route_after_extract,
+        {"end_clarify": END, "deterministic_engine": "deterministic_engine"},
+    )
+    builder.add_conditional_edges(
+        "deterministic_engine",
+        _route_after_engine,
+        {"end_clarify": END, "dispatch_approval_card": "dispatch_approval_card"},
+    )
+    builder.add_edge("dispatch_approval_card", "await_owner_decision")
+    builder.add_conditional_edges(
+        "await_owner_decision",
+        _route_after_hitl,
+        {
+            "execute_approved_writes": "execute_approved_writes",
+            "handle_rejected": "handle_rejected",
+        },
+    )
+    builder.add_edge("execute_approved_writes", END)
+    builder.add_edge("handle_rejected", END)
+    return builder
+
+
+class MicroCraftWorkflowEngine:
+    """Lifecycle-managed LangGraph runner backed by AsyncSqliteSaver (WAL mode)."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.settings.ensure_runtime_dirs()
+        self.nodes = MicroCraftNodes(settings)
+        self._conn: aiosqlite.Connection | None = None
+        self._checkpointer: AsyncSqliteSaver | None = None
+        self._graph: Any = None
+
+    async def startup(self) -> None:
+        """Open SQLite WAL connection and compile StateGraph."""
+        if self._graph is not None:
+            return
+        self._conn = await aiosqlite.connect(str(self.settings.checkpoint_db_file))
+        await self._conn.execute("PRAGMA journal_mode=WAL;")
+        await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.commit()
+        self._checkpointer = AsyncSqliteSaver(self._conn)
+        await self._checkpointer.setup()
+        self._graph = build_state_graph(self.nodes).compile(checkpointer=self._checkpointer)
+
+    async def shutdown(self) -> None:
+        """Close SQLite checkpoint connection cleanly."""
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+            self._checkpointer = None
+            self._graph = None
+
+    async def _ensure_started(self) -> Any:
+        if self._graph is None:
+            await self.startup()
+        return self._graph
+
+    async def process_message(
+        self,
+        *,
+        thread_id: str,
+        customer_phone: str,
+        customer_name: str = "عميل",
+        text: str = "",
+        channel: str = "console",
+        message_kind: str = "text",
+        audio_filename: str | None = None,
+        audio_bytes_b64: str | None = None,
+        transcript_hint: str | None = None,
+        stt_provider_override: str | None = None,
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a customer or owner turn through LangGraph until END or HITL interrupt()."""
+        graph = await self._ensure_started()
+        run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
+        config = {"configurable": {"thread_id": thread_id}}
+
+        input_state: MicroCraftState = {
+            "thread_id": thread_id,
+            "run_id": run_id,
+            "channel": channel,
+            "message_kind": message_kind,
+            "customer_phone": customer_phone,
+            "customer_name": customer_name,
+            "raw_input_text": text,
+            "audio_filename": audio_filename,
+            "audio_bytes_b64": audio_bytes_b64,
+            "transcript_hint": transcript_hint,
+            "stt_provider_override": stt_provider_override,
+            # Reset transient per-turn HITL/write fields cleanly while preserving pending_clarification_state
+            "clarification_needed": False,
+            "approval_card": None,
+            "hitl_dispatched": False,
+            "owner_decision": None,
+            "order_record": None,
+            "calendar_booking": None,
+            "invoice_result": None,
+            "whatsapp_dispatches": [],
+        }
+
+        result = await graph.ainvoke(input_state, config=config)
+        snapshot = await graph.aget_state(config)
+        interrupted = bool(snapshot.next)
+        return self._format_response(thread_id, result, interrupted=interrupted)
+
+    async def resume_hitl(
+        self,
+        *,
+        thread_id: str,
+        decision: OwnerDecision,
+    ) -> dict[str, Any]:
+        """Resume an interrupted LangGraph thread using Command(resume=decision)."""
+        graph = await self._ensure_started()
+        config = {"configurable": {"thread_id": thread_id}}
+        result = await graph.ainvoke(Command(resume=decision.model_dump()), config=config)
+        snapshot = await graph.aget_state(config)
+        interrupted = bool(snapshot.next)
+        return self._format_response(thread_id, result, interrupted=interrupted)
+
+    async def get_thread_state(self, thread_id: str) -> dict[str, Any]:
+        """Inspect persisted checkpointed state for a thread_id."""
+        graph = await self._ensure_started()
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await graph.aget_state(config)
+        values = dict(snapshot.values) if snapshot and snapshot.values else {}
+        return self._format_response(thread_id, values, interrupted=bool(snapshot.next))
+
+    @staticmethod
+    def _format_response(
+        thread_id: str,
+        state: dict[str, Any],
+        interrupted: bool,
+    ) -> dict[str, Any]:
+        return {
+            "thread_id": thread_id,
+            "run_id": state.get("run_id"),
+            "status": "awaiting_owner_approval" if interrupted else "completed",
+            "interrupted": interrupted,
+            "execution_path": state.get("execution_path"),
+            "clarification_needed": bool(state.get("clarification_needed", False)),
+            "customer_reply": state.get("customer_reply", ""),
+            "stt_result": state.get("stt_result"),
+            "triage_result": state.get("triage_result"),
+            "policy_decision": state.get("policy_decision"),
+            "extraction_result": state.get("extraction_result"),
+            "matched_lines": state.get("matched_lines", []),
+            "pricing": state.get("pricing"),
+            "inventory_check": state.get("inventory_check"),
+            "oven_slot": state.get("oven_slot"),
+            "approval_card": state.get("approval_card"),
+            "owner_decision": state.get("owner_decision"),
+            "order_record": state.get("order_record"),
+            "calendar_booking": state.get("calendar_booking"),
+            "invoice_result": state.get("invoice_result"),
+            "whatsapp_dispatches": state.get("whatsapp_dispatches", []),
+            "audit_hashes": state.get("audit_hashes", []),
+            "trace_events": state.get("trace_events", []),
+        }

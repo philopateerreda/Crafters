@@ -1,0 +1,52 @@
+{
+  "timestamp": "2026-12-02T19:06:15.343420+00:00",
+  "dataset_path": "data/synthetic/eval_dataset_200.jsonl",
+  "total_cases": 200,
+  "system1_backend": "arabic_rule_router",
+  "allergy_fn": 0,
+  "unauthorized_writes": 0,
+  "invariant_checks": 84,
+  "invariant_passes": 84,
+  "invariant_rate": 100.0,
+  "extraction_hits": 91,
+  "extraction_total": 95,
+  "extraction_accuracy": 95.79,
+  "s1_macro_f1": 0.9371,
+  "s1_accuracy": 97.0,
+  "s1_brier": 0.00471,
+  "s1_ece": 0.05884,
+  "s1_mean_ms": 0.1,
+  "s1_p95_ms": 0.1,
+  "reliability_bins": [
+    {
+      "bin": "[0.5, 0.6]",
+      "count": 4,
+      "avg_confidence": 0.517,
+      "accuracy": 0.0
+    },
+    {
+      "bin": "[0.7, 0.8]",
+      "count": 4,
+      "avg_confidence": 0.7008,
+      "accuracy": 1.0
+    },
+    {
+      "bin": "[0.8, 0.9]",
+      "count": 12,
+      "avg_confidence": 0.8519,
+      "accuracy": 1.0
+    },
+    {
+      "bin": "[0.9, 1.0]",
+      "count": 180,
+      "avg_confidence": 0.9515,
+      "accuracy": 0.9889
+    }
+  ],
+  "fast_inquiry_acc": 100.0,
+  "escalation_recall": 100.0,
+  "self_corr_rate": 100.0,
+  "audit_chain_valid": true,
+  "audit_record_count": 673,
+  "all_gates_passed": true
+}

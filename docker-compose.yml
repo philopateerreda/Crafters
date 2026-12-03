@@ -1,0 +1,85 @@
+services:
+  microcraft-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: microcraft-api
+    ports:
+      - "8000:8000"
+    environment:
+      APP_ENV: production
+      APP_HOST: 0.0.0.0
+      APP_PORT: 8000
+      LOCAL_FALLBACK: ${LOCAL_FALLBACK:-true}
+      SQLITE_DB_PATH: /app/data/runtime/microcraft.db
+      CHECKPOINT_DB_PATH: /app/data/runtime/langgraph_checkpoints.db
+      INVOICE_OUTPUT_DIR: /app/data/runtime/invoices
+      SYSTEM1_BACKEND: ${SYSTEM1_BACKEND:-auto}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-microcraft-verify-token-example}
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      GOOGLE_SHEETS_SPREADSHEET_ID: ${GOOGLE_SHEETS_SPREADSHEET_ID:-}
+      TIMEZONE: Asia/Amman
+    volumes:
+      - microcraft_runtime:/app/data/runtime
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  microcraft-sheets-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["mcp-standalone"]
+    command: ["python", "-m", "src.mcp_servers.sheets_server"]
+    environment:
+      LOCAL_FALLBACK: ${LOCAL_FALLBACK:-true}
+      SQLITE_DB_PATH: /app/data/runtime/microcraft.db
+    volumes:
+      - microcraft_runtime:/app/data/runtime
+
+  microcraft-calendar-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["mcp-standalone"]
+    command: ["python", "-m", "src.mcp_servers.calendar_server"]
+    environment:
+      LOCAL_FALLBACK: ${LOCAL_FALLBACK:-true}
+      SQLITE_DB_PATH: /app/data/runtime/microcraft.db
+    volumes:
+      - microcraft_runtime:/app/data/runtime
+
+  microcraft-invoice-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["mcp-standalone"]
+    command: ["python", "-m", "src.mcp_servers.invoice_server"]
+    environment:
+      LOCAL_FALLBACK: ${LOCAL_FALLBACK:-true}
+      INVOICE_OUTPUT_DIR: /app/data/runtime/invoices
+    volumes:
+      - microcraft_runtime:/app/data/runtime
+
+  microcraft-whatsapp-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["mcp-standalone"]
+    command: ["python", "-m", "src.mcp_servers.whatsapp_server"]
+    environment:
+      LOCAL_FALLBACK: ${LOCAL_FALLBACK:-true}
+      SQLITE_DB_PATH: /app/data/runtime/microcraft.db
+    volumes:
+      - microcraft_runtime:/app/data/runtime
+
+volumes:
+  microcraft_runtime:

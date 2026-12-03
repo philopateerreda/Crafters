@@ -1,0 +1,137 @@
+[
+  {
+    "zone_id": "PICKUP",
+    "name_ar": "استلام من المطبخ (طبربور)",
+    "name_en": "Kitchen Pickup (Tabarbour)",
+    "fee_jod": 0.0,
+    "available": true,
+    "estimated_minutes": 0,
+    "aliases": ["استلام", "بنفسي", "من المحل", "من المطبخ", "استلام شخصي", "pickup"]
+  },
+  {
+    "zone_id": "TABARBOUR",
+    "name_ar": "طبربور",
+    "name_en": "Tabarbour",
+    "fee_jod": 2.0,
+    "available": true,
+    "estimated_minutes": 25,
+    "aliases": ["طبربور", "طارق", "ضاحية الاقصى", "tabarbour"]
+  },
+  {
+    "zone_id": "JUBEIHA",
+    "name_ar": "الجبيهة",
+    "name_en": "Al Jubeiha",
+    "fee_jod": 2.5,
+    "available": true,
+    "estimated_minutes": 30,
+    "aliases": ["الجبيهة", "الجبيهه", "الجامعة الاردنية", "jubeiha"]
+  },
+  {
+    "zone_id": "SHMEISANI",
+    "name_ar": "الشميساني",
+    "name_en": "Shmeisani",
+    "fee_jod": 2.5,
+    "available": true,
+    "estimated_minutes": 30,
+    "aliases": ["الشميساني", "شميساني", "shmeisani"]
+  },
+  {
+    "zone_id": "ABDOUN",
+    "name_ar": "عبدون",
+    "name_en": "Abdoun",
+    "fee_jod": 3.5,
+    "available": true,
+    "estimated_minutes": 40,
+    "aliases": ["عبدون", "دير غبار", "abdoun"]
+  },
+  {
+    "zone_id": "KHALDA",
+    "name_ar": "خلدا",
+    "name_en": "Khalda",
+    "fee_jod": 3.5,
+    "available": true,
+    "estimated_minutes": 40,
+    "aliases": ["خلدا", "دير غبار", "دابوق", "khalda", "dabouq"]
+  },
+  {
+    "zone_id": "SWEIFIEH",
+    "name_ar": "الصويفية",
+    "name_en": "Sweifieh",
+    "fee_jod": 3.0,
+    "available": true,
+    "estimated_minutes": 35,
+    "aliases": ["الصويفية", "صويفية", "الرابية", "sweifieh"]
+  },
+  {
+    "zone_id": "TLA_AL_ALI",
+    "name_ar": "تلاع العلي",
+    "name_en": "Tla' Al-Ali",
+    "fee_jod": 3.0,
+    "available": true,
+    "estimated_minutes": 35,
+    "aliases": ["تلاع العلي", "تلاع", "خلدا تلاع", "tla al ali"]
+  },
+  {
+    "zone_id": "DAHIYAT_AL_RASHEED",
+    "name_ar": "ضاحية الرشيد",
+    "name_en": "Dahiyat Al-Rasheed",
+    "fee_jod": 2.5,
+    "available": true,
+    "estimated_minutes": 30,
+    "aliases": ["ضاحية الرشيد", "الرشيد", "المدينة الرياضية", "dahiyat al rasheed"]
+  },
+  {
+    "zone_id": "MARJ_AL_HAMAM",
+    "name_ar": "مرج الحمام",
+    "name_en": "Marj Al-Hamam",
+    "fee_jod": 4.0,
+    "available": true,
+    "estimated_minutes": 45,
+    "aliases": ["مرج الحمام", "المرج", "marj al hamam"]
+  },
+  {
+    "zone_id": "MUQABALAIN",
+    "name_ar": "المقابلين",
+    "name_en": "Al-Muqabalain",
+    "fee_jod": 3.5,
+    "available": true,
+    "estimated_minutes": 40,
+    "aliases": ["المقابلين", "مقابلين", "الياسمين", "muqabalain"]
+  },
+  {
+    "zone_id": "MARQA",
+    "name_ar": "ماركا",
+    "name_en": "Marka",
+    "fee_jod": 2.5,
+    "available": true,
+    "estimated_minutes": 30,
+    "aliases": ["ماركا", "ماركا الشمالية", "marka"]
+  },
+  {
+    "zone_id": "ZARQA",
+    "name_ar": "الزرقاء",
+    "name_en": "Zarqa",
+    "fee_jod": 5.0,
+    "available": true,
+    "estimated_minutes": 55,
+    "aliases": ["الزرقاء", "زرقا", "الرصيفة", "zarqa"]
+  },
+  {
+    "zone_id": "SALT",
+    "name_ar": "السلط",
+    "name_en": "Al-Salt",
+    "fee_jod": 5.0,
+    "available": true,
+    "estimated_minutes": 55,
+    "aliases": ["السلط", "سلط", "الفحيص", "salt"]
+  },
+  {
+    "zone_id": "IRBID",
+    "name_ar": "إربد",
+    "name_en": "Irbid",
+    "fee_jod": 0.0,
+    "available": false,
+    "estimated_minutes": 120,
+    "aliases": ["اربد", "إربد", "العقبة", "الكرك", "irbid"]
+  }
+]

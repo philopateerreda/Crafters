@@ -1,0 +1,256 @@
+"""Deterministic oven capacity, lead-time validation, and nearest-slot scheduler."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone, tzinfo
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from contracts.schemas import MatchedOrderLine, MenuCatalogItem, OvenSlotCheckResult
+from src.engine.menu_matcher import normalize_arabic
+
+WEEKDAY_MAP: dict[str, int] = {
+    "الاثنين": 0,
+    "الثلاثاء": 1,
+    "الاربعاء": 2,
+    "الخميس": 3,
+    "الجمعه": 4,
+    "السبت": 5,
+    "الاحد": 6,
+    "monday": 0,
+    "tuesday": 1,
+    "wednesday": 2,
+    "thursday": 3,
+    "friday": 4,
+    "saturday": 5,
+    "sunday": 6,
+}
+
+OPERATING_SLOT_HOURS = [8, 10, 12, 14, 16, 18]  # 2-hour windows: 08-10 .. 18-20
+
+
+class OvenScheduler:
+    """Pure-Python oven capacity & lead-time calculator in Asia/Amman timezone."""
+
+    def __init__(
+        self,
+        timezone_name: str = "Asia/Amman",
+        max_oven_units_per_slot: int = 6,
+    ) -> None:
+        self.tz = self._resolve_tz(timezone_name)
+        self.max_oven_units = max_oven_units_per_slot
+
+    @staticmethod
+    def _resolve_tz(timezone_name: str) -> tzinfo:
+        try:
+            return ZoneInfo(timezone_name)
+        except ZoneInfoNotFoundError:
+            return timezone(timedelta(hours=3), name="Asia/Amman")
+
+    def current_time(self, reference_now: datetime | None = None) -> datetime:
+        """Return timezone-aware current timestamp."""
+        if reference_now is None:
+            return datetime.now(self.tz)
+        if reference_now.tzinfo is None:
+            return reference_now.replace(tzinfo=self.tz)
+        return reference_now.astimezone(self.tz)
+
+    def parse_requested_window(
+        self,
+        date_raw: str | None,
+        time_raw: str | None,
+        reference_now: datetime | None = None,
+    ) -> tuple[datetime, datetime]:
+        """Parse Arabic/English date & time expressions into a 2-hour window."""
+        now = self.current_time(reference_now)
+        date_norm = normalize_arabic(date_raw or "")
+        time_norm = normalize_arabic(time_raw or "")
+
+        # Resolve target date
+        target_date = (now + timedelta(days=1)).date()  # sensible bakery default: tomorrow
+        if date_norm:
+            iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", date_norm)
+            if iso_match:
+                target_date = datetime.strptime(iso_match.group(1), "%Y-%m-%d").date()
+            elif "اليوم" in date_norm or "today" in date_norm:
+                target_date = now.date()
+            elif "بعد بكرا" in date_norm or "بعد غد" in date_norm:
+                target_date = (now + timedelta(days=2)).date()
+            elif "بكرا" in date_norm or "غدا" in date_norm or "tomorrow" in date_norm:
+                target_date = (now + timedelta(days=1)).date()
+            else:
+                for day_name, weekday_idx in WEEKDAY_MAP.items():
+                    if day_name in date_norm:
+                        days_ahead = (weekday_idx - now.weekday()) % 7
+                        if days_ahead == 0:
+                            days_ahead = 7
+                        target_date = (now + timedelta(days=days_ahead)).date()
+                        break
+
+        # Resolve 2-hour window start hour
+        slot_hour = 16  # Default: العصر 16:00-18:00
+        combined_time = f"{date_norm} {time_norm}".strip()
+        hour_match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\b", time_norm)
+        if hour_match:
+            parsed_hour = int(hour_match.group(1))
+            if (
+                ("العصر" in combined_time or "مسا" in combined_time or "بعد الظهر" in combined_time or "pm" in combined_time)
+                and 1 <= parsed_hour <= 11
+            ) or parsed_hour < 8 and "صباح" not in combined_time and "الصبح" not in combined_time:
+                parsed_hour += 12
+            # Snap to nearest valid 2-hour operating slot start
+            slot_hour = min(OPERATING_SLOT_HOURS, key=lambda h: abs(h - parsed_hour))
+        elif "الصبح" in combined_time or "صباح" in combined_time or "morning" in combined_time:
+            slot_hour = 10
+        elif "الظهر" in combined_time or "noon" in combined_time:
+            slot_hour = 12
+        elif "بعد الظهر" in combined_time:
+            slot_hour = 14
+        elif "العصر" in combined_time or "عصر" in combined_time or "afternoon" in combined_time:
+            slot_hour = 16
+        elif "المسا" in combined_time or "مساء" in combined_time or "ليل" in combined_time or "evening" in combined_time:
+            slot_hour = 18
+
+        slot_start = datetime(
+            target_date.year, target_date.month, target_date.day, slot_hour, 0, tzinfo=self.tz
+        )
+        slot_end = slot_start + timedelta(hours=2)
+        return slot_start, slot_end
+
+    def compute_requirements(
+        self,
+        lines: list[MatchedOrderLine],
+        catalog_lookup: dict[str, MenuCatalogItem],
+    ) -> tuple[int, float]:
+        """Return (required_oven_units, min_lead_hours_required) for an order."""
+        total_units = 0
+        max_prep_hours = 4.0
+        for line in lines:
+            cat = catalog_lookup.get(line.item_id)
+            if cat is not None:
+                total_units += int(cat.oven_units * max(1.0, line.quantity))
+                max_prep_hours = max(max_prep_hours, float(cat.prep_hours))
+            else:
+                total_units += max(1, int(line.quantity))
+        return max(1, total_units), max_prep_hours
+
+    def evaluate_slot(
+        self,
+        lines: list[MatchedOrderLine],
+        catalog_lookup: dict[str, MenuCatalogItem],
+        date_raw: str | None,
+        time_raw: str | None,
+        existing_bookings: list[dict[str, Any]],
+        reference_now: datetime | None = None,
+    ) -> OvenSlotCheckResult:
+        """Evaluate requested slot against lead time and oven bookings; suggest alternatives if conflicted."""
+        now = self.current_time(reference_now)
+        slot_start, slot_end = self.parse_requested_window(
+            date_raw=date_raw, time_raw=time_raw, reference_now=now
+        )
+        req_units, min_lead_hours = self.compute_requirements(lines, catalog_lookup)
+
+        used_units = self._used_units_in_window(slot_start, existing_bookings)
+        hours_until = (slot_start - now).total_seconds() / 3600.0
+        lead_time_ok = hours_until >= min_lead_hours
+        capacity_ok = (used_units + req_units) <= self.max_oven_units
+
+        conflict_reasons: list[str] = []
+        if not lead_time_ok:
+            conflict_reasons.append(
+                f"Insufficient lead time ({hours_until:.1f}h available < {min_lead_hours:.1f}h required)"
+            )
+        if not capacity_ok:
+            conflict_reasons.append(
+                f"Oven capacity exceeded ({used_units}+{req_units} > {self.max_oven_units} units)"
+            )
+
+        available = lead_time_ok and capacity_ok
+        suggested: list[dict[str, Any]] = []
+        if not available:
+            suggested = self._find_nearest_available_slots(
+                start_from=max(slot_start, now + timedelta(hours=min_lead_hours)),
+                req_units=req_units,
+                min_lead_hours=min_lead_hours,
+                existing_bookings=existing_bookings,
+                now=now,
+                limit=3,
+            )
+
+        return OvenSlotCheckResult(
+            requested_slot_start=slot_start.isoformat(),
+            requested_slot_end=slot_end.isoformat(),
+            available=available,
+            required_oven_units=req_units,
+            used_oven_units=used_units,
+            max_oven_units=self.max_oven_units,
+            lead_time_ok=lead_time_ok,
+            min_lead_hours_required=min_lead_hours,
+            conflict_reason="; ".join(conflict_reasons) if conflict_reasons else None,
+            suggested_slots=suggested,
+        )
+
+    def _used_units_in_window(
+        self,
+        slot_start: datetime,
+        existing_bookings: list[dict[str, Any]],
+    ) -> int:
+        slot_end = slot_start + timedelta(hours=2)
+        used = 0
+        for booking in existing_bookings:
+            try:
+                b_start = datetime.fromisoformat(str(booking["slot_start"]))
+                b_end = datetime.fromisoformat(str(booking["slot_end"]))
+                if b_start.tzinfo is None:
+                    b_start = b_start.replace(tzinfo=self.tz)
+                if b_end.tzinfo is None:
+                    b_end = b_end.replace(tzinfo=self.tz)
+            except (KeyError, ValueError):
+                continue
+            if b_start < slot_end and b_end > slot_start:
+                used += int(booking.get("required_oven_units", 1))
+        return used
+
+    def _find_nearest_available_slots(
+        self,
+        start_from: datetime,
+        req_units: int,
+        min_lead_hours: float,
+        existing_bookings: list[dict[str, Any]],
+        now: datetime,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        import math
+
+        suggestions: list[dict[str, Any]] = []
+        base_date = start_from.date()
+        requires_split_batches = req_units > self.max_oven_units
+        for day_offset in range(0, 8):
+            day = base_date + timedelta(days=day_offset)
+            for hour in OPERATING_SLOT_HOURS:
+                cand_start = datetime(day.year, day.month, day.day, hour, 0, tzinfo=self.tz)
+                if (cand_start - now).total_seconds() / 3600.0 < min_lead_hours:
+                    continue
+                used = self._used_units_in_window(cand_start, existing_bookings)
+                free_units = self.max_oven_units - used
+                fits_single_slot = (used + req_units) <= self.max_oven_units
+                fits_split_start = requires_split_batches and free_units >= 2
+                if fits_single_slot or fits_split_start:
+                    cand_end = cand_start + timedelta(hours=2)
+                    suggestions.append(
+                        {
+                            "slot_start": cand_start.isoformat(),
+                            "slot_end": cand_end.isoformat(),
+                            "used_oven_units": used,
+                            "free_oven_units": free_units,
+                            "split_batches_needed": (
+                                math.ceil(req_units / self.max_oven_units)
+                                if requires_split_batches
+                                else 1
+                            ),
+                        }
+                    )
+                    if len(suggestions) >= limit:
+                        return suggestions
+        return suggestions

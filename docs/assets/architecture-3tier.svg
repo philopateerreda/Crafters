@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 600" width="1120" height="600" role="img" aria-label="MicroCraft 3-Tier Hybrid Architecture">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#E11D48"/>
+    </marker>
+  </defs>
+
+  <rect width="1120" height="600" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="560" y="36" text-anchor="middle" fill="#0F172A" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.01em">
+    3-Tier Hybrid Architecture &amp; Replay-Safe HITL Pipeline
+  </text>
+
+  <!-- Row 1: Dual Ingress -->
+  <g transform="translate(40, 56)" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect width="1040" height="72" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <text x="18" y="24" fill="#64748B" font-size="11" font-weight="700" letter-spacing="0.06em">INGRESS CHANNELS (SHARED LANGGRAPH RUNTIME)</text>
+
+    <rect x="18" y="34" width="320" height="28" rx="6" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="178" y="52" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="500">WhatsApp Cloud API (/webhook/whatsapp)</text>
+
+    <rect x="358" y="34" width="352" height="28" rx="6" fill="#EFF6FF" stroke="#BFDBFE"/>
+    <text x="534" y="52" text-anchor="middle" fill="#1D4ED8" font-size="12" font-weight="500">RTL Web Console + Chrome Mic (/console)</text>
+
+    <rect x="730" y="34" width="292" height="28" rx="6" fill="#F1F5F9" stroke="#CBD5E1"/>
+    <text x="876" y="52" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="500">CLI Runner (scripts/cli_console.py)</text>
+  </g>
+
+  <line x1="560" y1="128" x2="560" y2="152" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Row 2: Senses + Tier 1 -->
+  <g transform="translate(40, 156)" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect x="0" y="0" width="490" height="114" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <rect x="0" y="0" width="4" height="114" rx="2" fill="#2563EB"/>
+    <text x="18" y="24" fill="#2563EB" font-size="11.5" font-weight="700" letter-spacing="0.04em">TIER 3 SENSES — DIALECT STT &amp; AUDIO GATE</text>
+    <text x="18" y="46" fill="#0F172A" font-size="12.5">1. ElevenLabs Scribe v2 (Jordanian bakery &amp; Amman keyterms)</text>
+    <text x="18" y="66" fill="#0F172A" font-size="12.5">2. Gemini Native Audio fallback (gemini-3.5-flash-lite)</text>
+    <text x="18" y="86" fill="#0F172A" font-size="12.5">3. OpenAI gpt-4o-transcribe -&gt; faster-whisper -&gt; local fallback</text>
+    <text x="18" y="104" fill="#64748B" font-size="11.5">Silence / low-confidence audio triggers clarification before triage</text>
+
+    <line x1="490" y1="57" x2="546" y2="57" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <rect x="550" y="0" width="490" height="114" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <rect x="550" y="0" width="4" height="114" rx="2" fill="#059669"/>
+    <text x="568" y="24" fill="#059669" font-size="11.5" font-weight="700" letter-spacing="0.04em">TIER 1 — SYSTEM 1 TRIAGE &amp; PRIORITY POLICY</text>
+    <text x="568" y="46" fill="#0F172A" font-size="12.5">Laya Multilingual -&gt; OpenJev (openjev-latest) -&gt; Arabic Rule Router</text>
+    <text x="568" y="66" fill="#0F172A" font-size="12.5">Conformal prediction set (alpha = 0.10), abstain &amp; risk heads</text>
+    <text x="568" y="86" fill="#BE123C" font-size="12" font-weight="600">Allergy (&gt;=0.25 / regex) &amp; Cancel/Complaint force Owner HITL</text>
+    <text x="568" y="104" fill="#64748B" font-size="11.5">Routes: FAST_INQUIRY | OWNER_OPS | OWNER_ESCALATE | S2_EXTRACT</text>
+  </g>
+
+  <line x1="835" y1="270" x2="835" y2="296" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="285" y1="270" x2="285" y2="296" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- Row 3: Tier 3 System 2 + Tier 2 Deterministic Engine -->
+  <g transform="translate(40, 300)" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect x="0" y="0" width="490" height="122" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <rect x="0" y="0" width="4" height="122" rx="2" fill="#4F46E5"/>
+    <text x="18" y="24" fill="#4F46E5" font-size="11.5" font-weight="700" letter-spacing="0.04em">TIER 3 — SYSTEM 2 MULTIMODAL LLM (ZERO WRITE)</text>
+    <text x="18" y="46" fill="#0F172A" font-size="12.5">Gemini 3.5 Flash-Lite (audio + text) + schema validate/repair loop</text>
+    <text x="18" y="66" fill="#0F172A" font-size="12.5">Extracts self-corrections, Arabizi, repeat edits, cake inscriptions</text>
+    <text x="18" y="86" fill="#B45309" font-size="12" font-weight="600">&lt;untrusted_customer_message&gt; isolation + injection detection</text>
+    <text x="18" y="106" fill="#475569" font-size="12">Concise Jordanian Arabic replies grounded in verified facts</text>
+
+    <line x1="490" y1="61" x2="546" y2="61" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <rect x="550" y="0" width="490" height="122" rx="10" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.5"/>
+    <text x="568" y="24" fill="#0F172A" font-size="11.5" font-weight="700" letter-spacing="0.04em">TIER 2 — DETERMINISTIC PYTHON + PYDANTIC ENGINE</text>
+    <text x="568" y="46" fill="#0F172A" font-size="12.5">MenuMatcher: Levantine normalization + RapidFuzz (40 items, 15 zones)</text>
+    <text x="568" y="66" fill="#0F172A" font-size="12.5">PricingEngine: Catalog JOD math + 30% deposit (&gt;=25 JOD / custom cake)</text>
+    <text x="568" y="86" fill="#0F172A" font-size="12.5">InventoryEngine (60 BOM items) &amp; OvenScheduler (Asia/Amman 2h slots)</text>
+    <text x="568" y="106" fill="#059669" font-size="12" font-weight="600">AuditLedger: Append-only SQLite WAL SHA-256 hash chain</text>
+  </g>
+
+  <line x1="560" y1="422" x2="560" y2="448" stroke="#E11D48" stroke-width="1.75" marker-end="url(#arrowRose)"/>
+
+  <!-- Row 4: Split Durable HITL + FastMCP Servers -->
+  <g transform="translate(40, 452)" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect x="0" y="0" width="490" height="114" rx="10" fill="#FFF1F2" stroke="#FECDD3" stroke-width="1.25"/>
+    <text x="18" y="24" fill="#BE123C" font-size="11.5" font-weight="700" letter-spacing="0.04em">REPLAY-SAFE DURABLE HITL (AsyncSqliteSaver WAL)</text>
+    <text x="18" y="46" fill="#0F172A" font-size="12.5">1. dispatch_approval_card_node (run_id SQLite idempotency)</text>
+    <text x="18" y="66" fill="#0F172A" font-size="12.5">2. await_owner_decision_node (ONLY interrupt(card_payload))</text>
+    <text x="18" y="86" fill="#BE123C" font-size="12" font-weight="600">Resume via Command(resume=approve | edit | reject)</text>
+    <text x="18" y="104" fill="#64748B" font-size="11">Survives process restarts with zero duplicate approval cards</text>
+
+    <line x1="490" y1="57" x2="546" y2="57" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+    <rect x="550" y="0" width="490" height="114" rx="10" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1.25"/>
+    <text x="568" y="24" fill="#047857" font-size="11.5" font-weight="700" letter-spacing="0.04em">4 REAL FASTMCP SERVERS (POST-APPROVAL WRITES)</text>
+    <text x="568" y="46" fill="#0F172A" font-size="12.5">• sheets_server.py — Google Sheets API + SQLite mirror + BOM deduct</text>
+    <text x="568" y="66" fill="#0F172A" font-size="12.5">• calendar_server.py — Google Calendar v3 + oven slot booking</text>
+    <text x="568" y="86" fill="#0F172A" font-size="12.5">• invoice_server.py — ReportLab + Reshaper + BiDi Arabic RTL PDF</text>
+    <text x="568" y="104" fill="#0F172A" font-size="12.5">• whatsapp_server.py — Meta Cloud API v21.0 + PDF media dispatch</text>
+  </g>
+</svg>

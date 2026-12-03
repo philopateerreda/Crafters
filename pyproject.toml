@@ -1,0 +1,78 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "microcraft"
+version = "0.2.0"
+description = "MicroCraft (من الفويس إلى الطلبية) — WhatsApp voice-to-order AI agent for Jordanian home bakeries and kitchens"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "langgraph>=1.2.12",
+    "langgraph-checkpoint-sqlite>=3.1.0",
+    "aiosqlite>=0.20.0",
+    "fastmcp>=3.0.0",
+    "mcp>=1.20.0",
+    "httpx>=0.27.2",
+    "python-multipart>=0.0.12",
+    "rapidfuzz>=3.9.0",
+    "reportlab>=4.2.0",
+    "arabic-reshaper>=3.0.0",
+    "python-bidi>=0.6.0",
+    "google-genai>=1.0.0",
+    "elevenlabs>=1.15.0",
+    "openai>=1.55.0",
+    "gspread>=6.1.0",
+    "google-api-python-client>=2.150.0",
+    "google-auth>=2.35.0",
+    "opentelemetry-api>=1.28.0",
+    "opentelemetry-sdk>=1.28.0",
+    "numpy>=1.26.0",
+    "tzdata>=2024.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.7.0",
+    "mypy>=1.13.0",
+    "pre-commit>=4.0.0",
+]
+ml = [
+    "transformers>=4.45.0",
+    "torch>=2.4.0",
+    "faster-whisper>=1.0.3",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["contracts*", "src*", "evals*", "scripts*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [".venv", "data/runtime", ".git", "__pycache__"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.mypy]
+python_version = "3.11"
+warn_return_any = true
+warn_unused_configs = true
+ignore_missing_imports = true
+exclude = ["^\\.venv/", "^data/"]

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 370" width="1120" height="370" role="img" aria-label="MicroCraft 3 Runtime Paths">
+  <rect width="1120" height="370" rx="14" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+  <text x="560" y="34" text-anchor="middle" fill="#0F172A" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="18" font-weight="700" letter-spacing="-0.01em">
+    3 Structurally Distinct Runtime Paths
+  </text>
+
+  <!-- Path 1 -->
+  <g transform="translate(36, 56)" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect width="330" height="284" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <rect width="330" height="4" rx="2" fill="#059669"/>
+    <text x="18" y="30" fill="#0F172A" font-size="14.5" font-weight="700">Path 1: FAST_INQUIRY</text>
+    <text x="18" y="50" fill="#059669" font-size="12" font-weight="600">3 Steps  •  Zero HITL  •  Read-Only MCP</text>
+    <line x1="18" y1="62" x2="312" y2="62" stroke="#F1F5F9" stroke-width="1"/>
+    <text x="18" y="84" fill="#334155" font-size="12">1. ingest_stt (text or audio)</text>
+    <text x="18" y="106" fill="#334155" font-size="12">2. system1_triage (max_prob &gt;= 0.85,</text>
+    <text x="34" y="124" fill="#334155" font-size="12">singleton set, allergy_flag = false)</text>
+    <text x="18" y="146" fill="#334155" font-size="12">3. fast_inquiry reads Menu &amp; Zones</text>
+    <text x="34" y="164" fill="#334155" font-size="12">from sheets_mcp -&gt; direct reply</text>
+    <rect x="18" y="190" width="294" height="76" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="30" y="212" fill="#059669" font-size="11" font-weight="700">EXAMPLE</text>
+    <text x="30" y="232" fill="#0F172A" font-size="11">"قديش كيلو المعمول؟ وبتوصلوا على طبربور؟"</text>
+    <text x="30" y="252" fill="#64748B" font-size="10.5">Returns 10.00-14.00 JOD + 2.00 JOD fee</text>
+  </g>
+
+  <!-- Path 2 -->
+  <g transform="translate(395, 56)" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect width="330" height="284" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <rect width="330" height="4" rx="2" fill="#2563EB"/>
+    <text x="18" y="30" fill="#0F172A" font-size="14.5" font-weight="700">Path 2: FULL_ORDER + HITL</text>
+    <text x="18" y="50" fill="#2563EB" font-size="12" font-weight="600">Clarification + Deterministic Engine + Interrupt</text>
+    <line x1="18" y1="62" x2="312" y2="62" stroke="#F1F5F9" stroke-width="1"/>
+    <text x="18" y="84" fill="#334155" font-size="12">1. STT + System 1 + Multimodal S2 Extract</text>
+    <text x="18" y="106" fill="#334155" font-size="12">2. Clarification loop if delivery/zone missing</text>
+    <text x="18" y="128" fill="#334155" font-size="12">3. Deterministic Pricing, BOM &amp; Oven Slot</text>
+    <text x="18" y="150" fill="#BE123C" font-size="12" font-weight="600">4. Split HITL interrupt(card) -&gt; Owner</text>
+    <text x="18" y="172" fill="#334155" font-size="12">5. Approve/Edit -&gt; Sheets + Cal + PDF + WA</text>
+    <rect x="18" y="190" width="294" height="76" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="30" y="212" fill="#2563EB" font-size="11" font-weight="700">MANDATORY SAFETY FLOWS</text>
+    <text x="30" y="232" fill="#0F172A" font-size="11">• Self-correction ("3... لا خليهم 2")</text>
+    <text x="30" y="252" fill="#0F172A" font-size="10.5">• Repeat+Allergy ("بدون جوز") &amp; Injections</text>
+  </g>
+
+  <!-- Path 3 -->
+  <g transform="translate(754, 56)" font-family="Inter, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif">
+    <rect width="330" height="284" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
+    <rect width="330" height="4" rx="2" fill="#0F172A"/>
+    <text x="18" y="30" fill="#0F172A" font-size="14.5" font-weight="700">Path 3: OWNER_OPS</text>
+    <text x="18" y="50" fill="#475569" font-size="12" font-weight="600">Skips Customer S2 Extraction</text>
+    <line x1="18" y1="62" x2="312" y2="62" stroke="#F1F5F9" stroke-width="1"/>
+    <text x="18" y="84" fill="#334155" font-size="12">1. ingest_stt + system1_triage</text>
+    <text x="18" y="106" fill="#334155" font-size="12">2. owner_ops_aggregate reads confirmed</text>
+    <text x="34" y="124" fill="#334155" font-size="12">orders via sheets_mcp</text>
+    <text x="18" y="146" fill="#334155" font-size="12">3. Expands recipe BOM vs stock levels</text>
+    <text x="18" y="168" fill="#334155" font-size="12">4. HITL Approval Card -&gt; Dispatch list</text>
+    <rect x="18" y="190" width="294" height="76" rx="8" fill="#F8FAFC" stroke="#E2E8F0"/>
+    <text x="30" y="212" fill="#0F172A" font-size="11" font-weight="700">EXAMPLE</text>
+    <text x="30" y="232" fill="#0F172A" font-size="11">"جهّزلي طلبيات الخميس وقائمة المشتريات"</text>
+    <text x="30" y="252" fill="#64748B" font-size="10.5">Bypasses customer extraction completely</text>
+  </g>
+</svg>

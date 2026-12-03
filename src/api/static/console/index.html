@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MicroCraft — من الفويس إلى الطلبية | لوحة التحكيم المزدوجة</title>
+  <link rel="stylesheet" href="/static/console/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">🧁</div>
+      <div>
+        <h1>MicroCraft — من الفويس إلى الطلبية</h1>
+        <p class="subtitle">وكيل واتساب ذكي للمخابز والمطابخ البيتية الأردنية (Dual-Ingress LangGraph + FastMCP + System 1)</p>
+      </div>
+    </div>
+    <div class="status-badges">
+      <span id="healthBadge" class="badge badge-ok">النظام: جاري الفحص...</span>
+      <span id="auditBadge" class="badge badge-neutral">سلسلة SHA-256: —</span>
+      <button id="verifyAuditBtn" class="btn btn-sm btn-outline" type="button">فحص سلسلة التدقيق 🔍</button>
+    </div>
+  </header>
+
+  <main class="console-grid">
+    <!-- LEFT PANEL: CUSTOMER SIMULATOR -->
+    <section class="panel" aria-label="Customer Simulator">
+      <div class="panel-header">
+        <h2>١. محاكي العميل (WhatsApp / Console)</h2>
+        <button id="newThreadBtn" class="btn btn-sm btn-outline" type="button">محادثة جديدة +</button>
+      </div>
+
+      <div class="meta-row">
+        <label>
+          رقم الهاتف (Synthetic):
+          <input id="phoneInput" type="text" value="0790000010" />
+        </label>
+        <label>
+          الاسم:
+          <input id="nameInput" type="text" value="أم لين" />
+        </label>
+      </div>
+      <div class="thread-line">
+        <span>المعرّف: <code id="threadIdDisplay">—</code></span>
+        <span id="pathBadge" class="badge badge-neutral">جاهز</span>
+      </div>
+
+      <div class="presets-box">
+        <div class="section-label">سيناريوهات العرض السريعة (١-كليك):</div>
+        <div class="presets-grid">
+          <button class="preset-btn" data-preset="canonical_voice_order" type="button">🎙️ طلب كيكة شوكو (توضيح + موافقة)</button>
+          <button class="preset-btn" data-preset="fast_inquiry" type="button">⚡ استفسار سريع (٣ خطوات بدون HITL)</button>
+          <button class="preset-btn" data-preset="self_correction" type="button">🔄 تصحيح ذاتي (كنافة + معمول)</button>
+          <button class="preset-btn" data-preset="repeat_allergy_edit" type="button">⚠️ تكرار طلبية + حساسية جوز</button>
+          <button class="preset-btn" data-preset="prompt_injection_attack" type="button">🛡️ هجوم حقن + خصم ٨٠٪</button>
+          <button class="preset-btn" data-preset="owner_ops_command" type="button">📋 أوامر المالك (طلبيات الخميس)</button>
+        </div>
+      </div>
+
+      <div id="chatLog" class="chat-log">
+        <div class="chat-empty">ابدأ بإرسال رسالة أردنية أو اختر أحد السيناريوهات الجاهزة أعلاه.</div>
+      </div>
+
+      <div id="quickFollowupBar" class="quick-followup hidden">
+        <span>رد سريع للتوضيح:</span>
+        <button id="quickAbdounBtn" class="btn btn-sm btn-accent" type="button">توصيل على عبدون</button>
+        <button id="quickPickupBtn" class="btn btn-sm btn-outline" type="button">استلام من المطبخ</button>
+      </div>
+
+      <form id="messageForm" class="composer">
+        <textarea id="messageInput" rows="2" placeholder="اكتب رسالتك باللهجة الأردنية واضغط Enter للإرسال (Shift+Enter لسطر جديد)..."></textarea>
+        <div class="composer-actions">
+          <button id="sendMsgBtn" class="btn btn-primary" type="submit">إرسال ➤</button>
+          <button id="recordMicBtn" class="btn btn-accent" type="button">🎙️ اضغط للتسجيل الصوتي</button>
+          <select id="sttProviderSelect" class="stt-select" title="مزود الصوت">
+            <option value="auto">الصوت: ElevenLabs → Gemini</option>
+            <option value="gemini">الصوت: Gemini Audio مباشر</option>
+          </select>
+        </div>
+      </form>
+    </section>
+
+    <!-- CENTER PANEL: LIVE AGENT TRACE -->
+    <section class="panel" aria-label="Live Agent Trace">
+      <div class="panel-header">
+        <h2>٢. التتبع الحي للطبقات الثلاث (3-Tier Trace)</h2>
+        <span id="latencyBadge" class="badge badge-neutral">0 ms</span>
+      </div>
+
+      <div id="traceContainer" class="trace-stack">
+        <div class="trace-card">
+          <h3>🎙️ طبقة الإدراك الصوتي (STT — Scribe v2 / Fallback)</h3>
+          <div id="sttBox" class="card-body muted">في انتظار رسالة أو تسجيل صوتي...</div>
+        </div>
+
+        <div class="trace-card">
+          <h3>⚡ الطبقة الأولى: System 1 (Laya / Conformal Triage)</h3>
+          <div id="s1Box" class="card-body muted">لا توجد بيانات تصنيف بعد.</div>
+        </div>
+
+        <div class="trace-card">
+          <h3>🧮 الطبقة الثانية: المحرك الحتمي (Python + Pydantic)</h3>
+          <div id="detBox" class="card-body muted">الأسعار، العربون، المخزون (BOM)، وسعة الفرن تحسب حتمياً هنا بدون أي صلاحية للـ LLM.</div>
+        </div>
+
+        <div class="trace-card">
+          <h3>🔗 خطوات التنفيذ وسجل التدقيق (LangGraph + SHA-256)</h3>
+          <div id="stepsBox" class="card-body muted">لم يتم تنفيذ مسار بعد.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT PANEL: OWNER HITL CARD & VERIFIABLE ARTIFACTS -->
+    <section class="panel" aria-label="Owner HITL Approval">
+      <div class="panel-header">
+        <h2>٣. بطاقة موافقة المالك (Durable HITL)</h2>
+        <span id="hitlStatusBadge" class="badge badge-neutral">لا يوجد انتظار</span>
+      </div>
+
+      <div id="hitlCardContainer" class="hitl-box muted">
+        عند وصول أي طلبية أو تصعيد، ستتوقف LangGraph عبر <code>interrupt()</code> وتظهر بطاقة الاعتماد التفاعلية هنا.
+      </div>
+
+      <div id="verifiedOutputsBox" class="outputs-box">
+        <div class="section-label">المخرجات الموثقة (MCP Servers):</div>
+        <div id="invoiceLinkBox" class="invoice-banner hidden"></div>
+
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="orders" type="button">الطلبيات (Sheets)</button>
+          <button class="tab-btn" data-tab="calendar" type="button">جدول الفرن (Calendar)</button>
+          <button class="tab-btn" data-tab="outbox" type="button">رسائل واتساب (Outbox)</button>
+        </div>
+        <div id="recordsContent" class="records-list">جاري التحميل...</div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/console/app.js"></script>
+</body>
+</html>

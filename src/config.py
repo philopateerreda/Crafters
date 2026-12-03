@@ -1,0 +1,132 @@
+"""Application settings and environment configuration for MicroCraft."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    """Typed runtime configuration loaded from environment / .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_env: str = Field(default="development")
+    app_host: str = Field(default="0.0.0.0")
+    app_port: int = Field(default=8000)
+    log_level: str = Field(default="INFO")
+    local_fallback: bool = Field(default=True)
+    strict_live_ai: bool = Field(default=False)
+
+    sqlite_db_path: str = Field(default="data/runtime/microcraft.db")
+    checkpoint_db_path: str = Field(default="data/runtime/langgraph_checkpoints.db")
+    invoice_output_dir: str = Field(default="data/runtime/invoices")
+
+    menu_catalog_path: str = Field(default="data/menu_catalog.json")
+    recipes_bom_path: str = Field(default="data/recipes_bom.json")
+    delivery_zones_path: str = Field(default="data/delivery_zones.json")
+
+    # Tier 1: System 1
+    system1_backend: str = Field(default="auto")
+    laya_model_id: str = Field(default="convaiinnovations/laya")
+    laya_device: str = Field(default="cpu")
+    laya_alpha: float = Field(default=0.10)
+    openjev_api_url: str = Field(default="https://api.codiv.ai/v1/systemone")
+    openjev_api_key: str = Field(default="")
+
+    # Tier 3: STT
+    stt_primary_provider: str = Field(default="elevenlabs")
+    elevenlabs_api_key: str = Field(default="")
+    elevenlabs_scribe_model: str = Field(default="scribe_v2")
+    openai_api_key: str = Field(default="")
+    openai_stt_model: str = Field(default="gpt-4o-transcribe")
+    whisper_model_size: str = Field(default="base")
+    stt_min_confidence: float = Field(default=0.55)
+
+    # Tier 3: System 2 LLM
+    gemini_api_key: str = Field(default="")
+    gemini_primary_model: str = Field(default="gemini-3.5-flash-lite")
+    gemini_fallback_model: str = Field(default="gemini-3.8-flash")
+
+    # WhatsApp Cloud API
+    whatsapp_api_version: str = Field(default="v21.0")
+    whatsapp_phone_number_id: str = Field(default="")
+    whatsapp_access_token: str = Field(default="")
+    whatsapp_verify_token: str = Field(default="microcraft-verify-token-example")
+    whatsapp_app_secret: str = Field(default="")
+    owner_whatsapp_number: str = Field(default="0790000999")
+    bakery_name_ar: str = Field(default="مخبز وحلويات الجادور البيتي")
+    bakery_name_en: str = Field(default="MicroCraft Artisan Bakery")
+
+    # Google Workspace
+    google_service_account_json: str = Field(default="")
+    google_sheets_spreadsheet_id: str = Field(default="")
+    google_calendar_id: str = Field(default="primary")
+    timezone: str = Field(default="Asia/Amman")
+    max_oven_units_per_slot: int = Field(default=6)
+
+    # Observability
+    otel_service_name: str = Field(default="microcraft-agent")
+    otel_exporter_otlp_endpoint: str = Field(default="")
+    langfuse_public_key: str = Field(default="")
+    langfuse_secret_key: str = Field(default="")
+    langfuse_host: str = Field(default="https://cloud.langfuse.com")
+
+    def resolve_path(self, raw_path: str) -> Path:
+        """Resolve a relative configuration path against PROJECT_ROOT."""
+        path = Path(raw_path)
+        if path.is_absolute():
+            return path
+        return PROJECT_ROOT / path
+
+    @property
+    def sqlite_db_file(self) -> Path:
+        return self.resolve_path(self.sqlite_db_path)
+
+    @property
+    def checkpoint_db_file(self) -> Path:
+        return self.resolve_path(self.checkpoint_db_path)
+
+    @property
+    def invoice_dir_path(self) -> Path:
+        return self.resolve_path(self.invoice_output_dir)
+
+    def ensure_runtime_dirs(self) -> None:
+        """Create parent directories for SQLite databases and generated invoices."""
+        self.sqlite_db_file.parent.mkdir(parents=True, exist_ok=True)
+        self.checkpoint_db_file.parent.mkdir(parents=True, exist_ok=True)
+        self.invoice_dir_path.mkdir(parents=True, exist_ok=True)
+
+
+_ACTIVE_SETTINGS: Settings | None = None
+
+
+def set_active_settings(settings: Settings | None) -> None:
+    """Override active runtime settings (useful for isolated tests & multi-instance runners)."""
+    global _ACTIVE_SETTINGS
+    _ACTIVE_SETTINGS = settings
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached settings instance."""
+    settings = Settings()
+    settings.ensure_runtime_dirs()
+    return settings
+
+
+def get_active_settings() -> Settings:
+    """Return active overridden settings if set, else default cached Settings."""
+    if _ACTIVE_SETTINGS is not None:
+        _ACTIVE_SETTINGS.ensure_runtime_dirs()
+        return _ACTIVE_SETTINGS
+    return get_settings()
