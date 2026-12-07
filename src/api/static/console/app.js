@@ -12,6 +12,7 @@
     chatLog: document.getElementById("chatLog"),
     messageForm: document.getElementById("messageForm"),
     messageInput: document.getElementById("messageInput"),
+    sendMsgBtn: document.getElementById("sendMsgBtn"),
     recordMicBtn: document.getElementById("recordMicBtn"),
     uploadAudioBtn: document.getElementById("uploadAudioBtn"),
     audioUploadInput: document.getElementById("audioUploadInput"),
@@ -39,6 +40,7 @@
     hitlCardContainer: document.getElementById("hitlCardContainer"),
     invoiceLinkBox: document.getElementById("invoiceLinkBox"),
     recordsContent: document.getElementById("recordsContent"),
+    toastStack: document.getElementById("toastStack"),
   };
 
   function escapeHtml(value) {
@@ -48,6 +50,20 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;")
       .replace(/'/g, "&#39;");
+  }
+
+  function showToast(message, variant = "ok") {
+    if (!els.toastStack) return;
+    const toast = document.createElement("div");
+    toast.className = `toast toast-${variant}`;
+    toast.textContent = message;
+    els.toastStack.appendChild(toast);
+    setTimeout(() => {
+      toast.style.opacity = "0";
+      toast.style.transform = "translateY(4px)";
+      toast.style.transition = "opacity 0.2s ease, transform 0.2s ease";
+      setTimeout(() => toast.remove(), 220);
+    }, 3600);
   }
 
   function safePdfPath(rawUrl) {
@@ -139,7 +155,25 @@
     connectSse(currentThreadId);
   }
 
+  function showTypingIndicator() {
+    removeTypingIndicator();
+    const empty = els.chatLog.querySelector(".chat-empty");
+    if (empty) empty.remove();
+    const el = document.createElement("div");
+    el.className = "bubble-typing";
+    el.id = "agentTypingIndicator";
+    el.innerHTML = '<span class="typing-dot"></span><span class="typing-dot"></span><span class="typing-dot"></span>';
+    els.chatLog.appendChild(el);
+    els.chatLog.scrollTop = els.chatLog.scrollHeight;
+  }
+
+  function removeTypingIndicator() {
+    const existing = document.getElementById("agentTypingIndicator");
+    if (existing) existing.remove();
+  }
+
   function appendBubble(sender, text) {
+    removeTypingIndicator();
     const empty = els.chatLog.querySelector(".chat-empty");
     if (empty) empty.remove();
     const div = document.createElement("div");
@@ -163,13 +197,13 @@
       els.healthBadge.textContent = systemPaused
         ? `النظام: متوقف مؤقتاً (/pause) (${modeTag})`
         : `النظام: متصل (${modeTag})`;
-      els.healthBadge.className = `badge ${systemPaused ? "badge-warn" : "badge-ok"}`;
+      els.healthBadge.className = `badge badge-dot ${systemPaused ? "badge-warn" : "badge-ok"}`;
       els.auditBadge.textContent = `سلسلة SHA-256: ${data.audit_chain_valid ? "سليمة ✅" : "خلل ❌"} (${data.audit_records})`;
       els.auditBadge.className = `badge ${data.audit_chain_valid ? "badge-ok" : "badge-err"}`;
       await refreshPendingSwitcher();
     } catch {
       els.healthBadge.textContent = "النظام: غير متصل";
-      els.healthBadge.className = "badge badge-err";
+      els.healthBadge.className = "badge badge-dot badge-err";
     }
   }
 
@@ -220,7 +254,7 @@
           if (activeTab === "orders") {
             const total = it.pricing ? `${Number(it.pricing.total_jod).toFixed(2)} د.أ` : "—";
             const invBtn = it.invoice_path
-              ? ` | <a href="/api/invoices/${encodeURIComponent(it.order_id)}.pdf" target="_blank" rel="noopener">فاتورة PDF</a>`
+              ? ` | <a href="/api/invoices/${encodeURIComponent(it.order_id)}.pdf" target="_blank" rel="noopener">فاتورة PDF 📄</a>`
               : "";
             return `<div class="record-item"><strong>${escapeHtml(it.order_id)}</strong> — ${escapeHtml(it.customer_name)} (${escapeHtml(it.status)}) | ${escapeHtml(total)}${invBtn}</div>`;
           }
@@ -283,7 +317,7 @@
       els.s1Box.innerHTML = `
         <div><strong>Backend:</strong> <code>${escapeHtml(t.backend_used)}</code> | <strong>Intent:</strong> <code>${escapeHtml(t.intent)}</code> | <strong>Route:</strong> <code>${escapeHtml(p.route || "—")}</code></div>
         <div><strong>Conformal Set:</strong> ${escapeHtml(JSON.stringify(t.prediction_set || []))} | <strong>Allergy:</strong> ${p.allergy_flag ? "⚠️ نعم" : "لا"}</div>
-        <div style="margin-top:6px">${bars}</div>
+        <div style="margin-top:7px">${bars}</div>
       `;
     } else {
       els.s1Box.innerHTML = '<span class="muted">لا توجد بيانات تصنيف.</span>';
@@ -308,7 +342,7 @@
           .join("");
         els.planBox.innerHTML = `
           <div><strong>النمط:</strong> <code>${escapeHtml(res.planner_mode || plan.model_used || "deterministic")}</code> | <strong>المراحل:</strong> ${phases || "—"} | <strong>الإجراءات المقترحة:</strong> ${escapeHtml((plan.proposed_actions || []).length)}</div>
-          ${stepItems ? `<ul style="margin:6px 0 0;padding-right:18px">${stepItems}</ul>` : ""}
+          ${stepItems ? `<ul>${stepItems}</ul>` : ""}
         `;
       } else {
         els.planBox.innerHTML = '<span class="muted">لم يُنشأ مخطط أدوات لهذه الخطوة.</span>';
@@ -326,7 +360,7 @@
         )
         .join("");
       els.detBox.innerHTML = `
-        ${itemsHtml ? `<ul style="margin:0 0 6px;padding-right:18px">${itemsHtml}</ul>` : ""}
+        ${itemsHtml ? `<ul>${itemsHtml}</ul>` : ""}
         ${pr ? `<div><strong>الإجمالي:</strong> ${Number(pr.total_jod).toFixed(2)} د.أ (توصيل: ${Number(pr.delivery_fee_jod).toFixed(2)} د.أ) | <strong>العربون:</strong> ${Number(pr.deposit_required_jod).toFixed(2)} د.أ | <strong>خصم LLM:</strong> ${Number(pr.discount_applied_jod).toFixed(2)} د.أ</div>` : ""}
         ${inv ? `<div><strong>المخزون (BOM):</strong> ${inv.sufficient ? "✅ متوفر" : `⚠️ نقص ${escapeHtml((inv.shortages || []).length)} مواد`}</div>` : ""}
         ${slot ? `<div><strong>سعة الفرن:</strong> ${slot.available ? "✅ متاح" : `⚠️ تعارض (${escapeHtml(slot.conflict_reason)})`} | <code>${escapeHtml(slot.requested_slot_start)}</code></div>` : ""}
@@ -358,7 +392,7 @@
       }
     }
 
-    const stepsHtml = (res.trace_events || []).map((e) => `<code>${escapeHtml(e.step)}</code>`).join(" → ");
+    const stepsHtml = (res.trace_events || []).map((e) => `<code>${escapeHtml(e.step)}</code>`).join(" ← ");
     const lastHash = (res.audit_hashes || []).slice(-1)[0] || "—";
     els.stepsBox.innerHTML = `
       <div>${stepsHtml || "—"}</div>
@@ -381,12 +415,13 @@
 
   function renderHitlCard(res) {
     if (!res.interrupted || !res.approval_card) {
+      els.hitlCardContainer.classList.remove("hitl-active");
       els.hitlStatusBadge.textContent = res.order_record ? "معتمد ومنفذ ✅" : "لا يوجد انتظار";
       els.hitlStatusBadge.className = `badge ${res.order_record ? "badge-ok" : "badge-neutral"}`;
       if (res.owner_decision) {
         els.hitlCardContainer.innerHTML = `
           <div><strong>قرار المالك:</strong> <code>${escapeHtml(res.owner_decision.action)}</code></div>
-          <div>${escapeHtml(res.customer_reply || "")}</div>
+          <div class="hitl-summary-box">${escapeHtml(res.customer_reply || "")}</div>
         `;
       } else {
         els.hitlCardContainer.innerHTML = '<div class="muted">لا توجد بطاقة موافقة معلقة على هذه المحادثة.</div>';
@@ -395,6 +430,7 @@
     }
 
     const card = res.approval_card;
+    els.hitlCardContainer.classList.add("hitl-active");
     els.hitlStatusBadge.textContent = `بانتظار المالك (${card.approval_id}) ⏸️`;
     els.hitlStatusBadge.className = "badge badge-warn";
 
@@ -408,7 +444,7 @@
       ${allergyHtml}
       ${securityHtml}
       <div><strong>نوع البطاقة:</strong> <code>${escapeHtml(card.card_type)}</code> | <strong>المرجع:</strong> <code>${escapeHtml(card.approval_id)}</code></div>
-      <div style="white-space:pre-wrap; margin-top:6px;">${escapeHtml(card.summary_ar)}</div>
+      <div class="hitl-summary-box">${escapeHtml(card.summary_ar)}</div>
       <div class="hitl-actions">
         <button id="hitlApproveBtn" class="btn btn-accent" type="button">اعتماد وتنفيذ ✅</button>
         <button id="hitlToggleEditBtn" class="btn btn-secondary" type="button">تعديل واعتماد ✏️</button>
@@ -417,19 +453,28 @@
       <div id="hitlEditDrawer" class="edit-drawer hidden">
         <label>المجموع النهائي (د.أ): <input id="editTotalInput" type="number" step="0.5" value="${escapeHtml(defaultTotal)}" /></label>
         <label>العربون (د.أ): <input id="editDepositInput" type="number" step="0.5" value="${escapeHtml(defaultDeposit)}" /></label>
-        <label>موعد الفرن (ISO): <input id="editSlotInput" type="text" value="${escapeHtml(defaultSlot)}" /></label>
+        <label>موعد الفرن (ISO): <input id="editSlotInput" type="text" dir="ltr" value="${escapeHtml(defaultSlot)}" /></label>
         <label>ملاحظة المالك: <input id="editNotesInput" type="text" placeholder="تعديل من المالك..." /></label>
         <button id="hitlConfirmEditBtn" class="btn btn-primary" style="grid-column: span 2;" type="button">حفظ التعديل والاعتماد ✅</button>
+      </div>
+      <div id="hitlRejectDrawer" class="reject-drawer hidden">
+        <label>سبب الرفض (اختياري): <input id="rejectReasonInput" type="text" value="انشغال جدول الفرن" /></label>
+        <button id="hitlConfirmRejectBtn" class="btn btn-danger" type="button">تأكيد الرفض ❌</button>
       </div>
     `;
 
     document.getElementById("hitlApproveBtn").onclick = () => submitHitl({ action: "approve" });
-    document.getElementById("hitlRejectBtn").onclick = () => {
-      const reason = prompt("سبب الرفض (اختياري):", "انشغال جدول الفرن") || "رفض من المالك";
-      submitHitl({ action: "reject", owner_reason: reason });
-    };
     document.getElementById("hitlToggleEditBtn").onclick = () => {
+      document.getElementById("hitlRejectDrawer").classList.add("hidden");
       document.getElementById("hitlEditDrawer").classList.toggle("hidden");
+    };
+    document.getElementById("hitlRejectBtn").onclick = () => {
+      document.getElementById("hitlEditDrawer").classList.add("hidden");
+      document.getElementById("hitlRejectDrawer").classList.toggle("hidden");
+    };
+    document.getElementById("hitlConfirmRejectBtn").onclick = () => {
+      const reason = document.getElementById("rejectReasonInput").value.trim() || "رفض من المالك";
+      submitHitl({ action: "reject", owner_reason: reason });
     };
     document.getElementById("hitlConfirmEditBtn").onclick = () => {
       const total = parseFloat(document.getElementById("editTotalInput").value);
@@ -457,16 +502,18 @@
       if (!res.ok) throw new Error(data.detail || "HITL error");
       if (data.customer_reply) appendBubble("agent", data.customer_reply);
       renderTrace(data);
+      showToast(`تم تنفيذ قرار المالك: ${decision.action}`, decision.action === "reject" ? "warn" : "ok");
       await refreshHealth();
       await refreshRecords();
     } catch (err) {
-      alert("خطأ أثناء تنفيذ قرار المالك: " + err.message);
+      showToast("خطأ أثناء تنفيذ قرار المالك: " + err.message, "err");
     }
   }
 
   async function sendConsoleMessage(text) {
     if (!text.trim()) return;
     appendBubble("user", text);
+    showTypingIndicator();
     try {
       const res = await fetch("/api/console/message", {
         method: "POST",
@@ -481,6 +528,7 @@
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Request failed");
       if (data.customer_reply) appendBubble("agent", data.customer_reply);
+      else removeTypingIndicator();
       renderTrace(data);
       await refreshHealth();
       await refreshRecords();
@@ -507,6 +555,7 @@
     voiceBubble.appendChild(audioEl);
     els.chatLog.appendChild(voiceBubble);
     els.chatLog.scrollTop = els.chatLog.scrollHeight;
+    showTypingIndicator();
 
     const form = new FormData();
     form.append("audio_file", blob, filename);
@@ -526,6 +575,7 @@
       statusDiv.textContent = `🎙️ [${prov}]: "${txt}"`;
     }
     if (data.customer_reply) appendBubble("agent", data.customer_reply);
+    else removeTypingIndicator();
     renderTrace(data);
     await refreshHealth();
     await refreshRecords();
@@ -592,7 +642,7 @@
       return;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      alert("متصفحك لا يدعم التسجيل من الميكروفون على هذا الرابط.");
+      showToast("متصفحك لا يدعم التسجيل من الميكروفون على هذا الرابط.", "err");
       return;
     }
     try {
@@ -645,7 +695,7 @@
         els.recordMicBtn.textContent = `🔴 جاري التسجيل... اضغط للإرسال (${recSeconds}s)`;
       }, 1000);
     } catch (err) {
-      alert("تعذر فتح الميكروفون (تأكد من السماح للموقع باستخدام المايك في Chrome): " + err.message);
+      showToast("تعذر فتح الميكروفون: " + err.message, "err");
     }
   });
 
@@ -669,6 +719,7 @@
       const endpoint = systemPaused ? "/api/system/resume" : "/api/system/pause";
       await fetch(endpoint, { method: "POST" });
       await refreshHealth();
+      showToast(systemPaused ? "تم إيقاف الكتابة مؤقتاً (/pause)" : "تم استئناف الكتابة", systemPaused ? "warn" : "ok");
     });
   }
 
@@ -702,16 +753,27 @@
   els.quickPickupBtn.addEventListener("click", () => sendConsoleMessage("استلام من المطبخ"));
 
   els.verifyAuditBtn.addEventListener("click", async () => {
-    const res = await fetch("/api/audit-verify");
-    const data = await res.json();
-    alert(`SHA-256 Ledger Valid: ${data.valid} | Records: ${data.record_count}`);
-    await refreshHealth();
+    try {
+      const res = await fetch("/api/audit-verify");
+      const data = await res.json();
+      showToast(
+        `سلسلة SHA-256: ${data.valid ? "سليمة ✅" : "غير صالحة ❌"} | السجلات: ${data.record_count}`,
+        data.valid ? "ok" : "err"
+      );
+      await refreshHealth();
+    } catch {
+      showToast("تعذر فحص سلسلة التدقيق حالياً.", "err");
+    }
   });
 
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-selected", "false");
+      });
       btn.classList.add("active");
+      btn.setAttribute("aria-selected", "true");
       activeTab = btn.dataset.tab;
       refreshRecords();
     });

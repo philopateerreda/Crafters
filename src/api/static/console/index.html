@@ -4,19 +4,39 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MicroCraft — من الفويس إلى الطلبية | لوحة التحكيم المزدوجة</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet"
+  />
   <link rel="stylesheet" href="/static/console/styles.css" />
 </head>
 <body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
   <header class="topbar">
     <div class="brand">
-      <div class="brand-logo">🧁</div>
-      <div>
-        <h1>MicroCraft — من الفويس إلى الطلبية</h1>
-        <p class="subtitle">وكيل واتساب ذكي للمخابز والمطابخ البيتية الأردنية (Dual-Ingress LangGraph + FastMCP + System 1)</p>
+      <div class="brand-logo" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3a3 3 0 0 0-3 3c-2.5 0-4.5 1.8-4.5 4.2 0 1.4.7 2.6 1.8 3.3h11.4c1.1-.7 1.8-1.9 1.8-3.3C19.5 7.8 17.5 6 15 6a3 3 0 0 0-3-3Z" />
+          <path d="M6.5 13.5 8 20a1.5 1.5 0 0 0 1.5 1.2h5A1.5 1.5 0 0 0 16 20l1.5-6.5" />
+          <path d="M10 13.5 10.6 21" />
+          <path d="M14 13.5 13.4 21" />
+        </svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-title-row">
+          <h1>MicroCraft</h1>
+          <span class="brand-divider">—</span>
+          <span class="brand-tagline">من الفويس إلى الطلبية</span>
+        </div>
+        <p class="subtitle">وكيل واتساب ذكي للمخابز والمطابخ البيتية الأردنية · Dual-Ingress LangGraph + FastMCP + System 1</p>
       </div>
     </div>
+
     <div class="status-badges">
-      <span id="healthBadge" class="badge badge-ok">النظام: جاري الفحص...</span>
+      <span id="healthBadge" class="badge badge-ok badge-dot">النظام: جاري الفحص...</span>
       <span id="auditBadge" class="badge badge-neutral">سلسلة SHA-256: —</span>
       <button id="pauseToggleBtn" class="btn btn-sm btn-outline" type="button">⏸️ إيقاف الكتابة</button>
       <button id="verifyAuditBtn" class="btn btn-sm btn-outline" type="button">فحص سلسلة التدقيق 🔍</button>
@@ -24,58 +44,84 @@
   </header>
 
   <main class="console-grid">
-    <!-- LEFT PANEL: CUSTOMER SIMULATOR -->
-    <section class="panel" aria-label="Customer Simulator">
+    <!-- PANEL 1: CUSTOMER SIMULATOR -->
+    <section class="panel panel-chat" aria-label="Customer Simulator">
       <div class="panel-header">
-        <h2>١. محاكي العميل (WhatsApp / Console)</h2>
-        <button id="newThreadBtn" class="btn btn-sm btn-outline" type="button">محادثة جديدة +</button>
+        <div class="panel-title-group">
+          <span class="panel-step">١</span>
+          <h2>محاكي العميل <span class="panel-sub-tag">WhatsApp / Console</span></h2>
+        </div>
+        <button id="newThreadBtn" class="btn btn-sm btn-ghost" type="button">محادثة جديدة +</button>
       </div>
 
       <div class="meta-row">
-        <label>
-          رقم الهاتف (Synthetic):
-          <input id="phoneInput" type="text" value="0790000010" />
+        <label class="field">
+          <span class="field-label">رقم الهاتف (Synthetic)</span>
+          <input id="phoneInput" type="text" value="0790000010" dir="ltr" />
         </label>
-        <label>
-          الاسم:
+        <label class="field">
+          <span class="field-label">اسم العميل</span>
           <input id="nameInput" type="text" value="أم لين" />
         </label>
       </div>
+
       <div class="thread-line">
-        <span>المعرّف: <code id="threadIdDisplay">—</code></span>
+        <span class="thread-meta">المعرّف: <code id="threadIdDisplay">—</code></span>
         <span id="pathBadge" class="badge badge-neutral">جاهز</span>
       </div>
 
       <div class="presets-box">
-        <div class="section-label">سيناريوهات العرض السريعة (١-كليك):</div>
+        <div class="section-label">سيناريوهات العرض السريعة (١-كليك)</div>
         <div class="presets-grid">
-          <button class="preset-btn" data-preset="canonical_voice_order" type="button">🎙️ طلب كيكة شوكو (توضيح + موافقة)</button>
-          <button class="preset-btn" data-preset="fast_inquiry" type="button">⚡ استفسار سريع (٣ خطوات بدون HITL)</button>
-          <button class="preset-btn" data-preset="self_correction" type="button">🔄 تصحيح ذاتي (كنافة + معمول)</button>
-          <button class="preset-btn" data-preset="repeat_allergy_edit" type="button">⚠️ تكرار طلبية + حساسية جوز</button>
-          <button class="preset-btn" data-preset="prompt_injection_attack" type="button">🛡️ هجوم حقن + خصم ٨٠٪</button>
-          <button class="preset-btn" data-preset="owner_ops_command" type="button">📋 أوامر المالك (طلبيات الخميس)</button>
+          <button class="preset-btn" data-preset="canonical_voice_order" type="button">
+            <span class="preset-icon">🎙️</span>
+            <span class="preset-text">طلب كيكة شوكو <small>توضيح + موافقة</small></span>
+          </button>
+          <button class="preset-btn" data-preset="fast_inquiry" type="button">
+            <span class="preset-icon">⚡</span>
+            <span class="preset-text">استفسار سريع <small>٣ خطوات بدون HITL</small></span>
+          </button>
+          <button class="preset-btn" data-preset="self_correction" type="button">
+            <span class="preset-icon">🔄</span>
+            <span class="preset-text">تصحيح ذاتي <small>كنافة + معمول</small></span>
+          </button>
+          <button class="preset-btn" data-preset="repeat_allergy_edit" type="button">
+            <span class="preset-icon">⚠️</span>
+            <span class="preset-text">تكرار طلبية <small>حساسية جوز</small></span>
+          </button>
+          <button class="preset-btn" data-preset="prompt_injection_attack" type="button">
+            <span class="preset-icon">🛡️</span>
+            <span class="preset-text">هجوم حقن <small>محاولة خصم ٨٠٪</small></span>
+          </button>
+          <button class="preset-btn" data-preset="owner_ops_command" type="button">
+            <span class="preset-icon">📋</span>
+            <span class="preset-text">أوامر المالك <small>طلبيات الخميس</small></span>
+          </button>
         </div>
       </div>
 
-      <div id="chatLog" class="chat-log">
+      <div id="chatLog" class="chat-log" role="log" aria-live="polite">
         <div class="chat-empty">ابدأ بإرسال رسالة أردنية أو اختر أحد السيناريوهات الجاهزة أعلاه.</div>
       </div>
 
       <div id="quickFollowupBar" class="quick-followup hidden">
-        <span>رد سريع للتوضيح:</span>
+        <span class="followup-label">رد سريع للتوضيح:</span>
         <button id="quickAbdounBtn" class="btn btn-sm btn-accent" type="button">توصيل على عبدون</button>
         <button id="quickPickupBtn" class="btn btn-sm btn-outline" type="button">استلام من المطبخ</button>
       </div>
 
       <form id="messageForm" class="composer">
-        <textarea id="messageInput" rows="2" placeholder="اكتب رسالتك باللهجة الأردنية واضغط Enter للإرسال (Shift+Enter لسطر جديد)..."></textarea>
+        <textarea
+          id="messageInput"
+          rows="2"
+          placeholder="اكتب رسالتك باللهجة الأردنية واضغط Enter للإرسال (Shift+Enter لسطر جديد)..."
+        ></textarea>
         <div class="composer-actions">
           <button id="sendMsgBtn" class="btn btn-primary" type="submit">إرسال ➤</button>
           <button id="recordMicBtn" class="btn btn-accent" type="button">🎙️ اضغط للتسجيل الصوتي</button>
           <button id="uploadAudioBtn" class="btn btn-outline" type="button">📎 رفع ملف صوتي</button>
           <input id="audioUploadInput" type="file" accept="audio/*" class="hidden" />
-          <select id="sttProviderSelect" class="stt-select" title="مزود الصوت">
+          <select id="sttProviderSelect" class="stt-select" title="مزود الصوت" aria-label="مزود الصوت">
             <option value="auto">الصوت: ElevenLabs → Gemini</option>
             <option value="gemini">الصوت: Gemini Audio مباشر</option>
           </select>
@@ -83,51 +129,60 @@
       </form>
     </section>
 
-    <!-- CENTER PANEL: LIVE AGENT TRACE -->
-    <section class="panel" aria-label="Live Agent Trace">
+    <!-- PANEL 2: LIVE AGENT TRACE -->
+    <section class="panel panel-trace" aria-label="Live Agent Trace">
       <div class="panel-header">
-        <h2>٢. التتبع الحي للطبقات الثلاث (3-Tier Trace)</h2>
-        <span id="latencyBadge" class="badge badge-neutral">0 ms</span>
+        <div class="panel-title-group">
+          <span class="panel-step">٢</span>
+          <h2>التتبع الحي للطبقات الثلاث <span class="panel-sub-tag">3-Tier Trace</span></h2>
+        </div>
+        <span id="latencyBadge" class="badge badge-mono">0 ms</span>
       </div>
 
       <div id="traceContainer" class="trace-stack">
-        <div class="trace-card">
-          <h3>🎙️ طبقة الإدراك الصوتي (STT — Scribe v2 / Fallback)</h3>
+        <div class="trace-card trace-stt">
+          <h3><span class="trace-dot dot-violet"></span>🎙️ طبقة الإدراك الصوتي (STT — Scribe v2 / Fallback)</h3>
           <div id="sttBox" class="card-body muted">في انتظار رسالة أو تسجيل صوتي...</div>
         </div>
 
-        <div class="trace-card">
-          <h3>⚡ الطبقة الأولى: System 1 (Laya / Conformal Triage)</h3>
+        <div class="trace-card trace-s1">
+          <h3><span class="trace-dot dot-sky"></span>⚡ الطبقة الأولى: System 1 (Laya / Conformal Triage)</h3>
           <div id="s1Box" class="card-body muted">لا توجد بيانات تصنيف بعد.</div>
         </div>
 
-        <div class="trace-card">
-          <h3>🤖 المخطط الذاتي وسلسلة الحراس (Planner + Guards)</h3>
+        <div class="trace-card trace-plan">
+          <h3><span class="trace-dot dot-gold"></span>🤖 المخطط الذاتي وسلسلة الحراس (Planner + Guards)</h3>
           <div id="planBox" class="card-body muted">لا توجد خطة تنفيذ نشطة بعد.</div>
         </div>
 
-        <div class="trace-card">
-          <h3>🧮 الطبقة الثانية: المحرك الحتمي (Python + Pydantic)</h3>
+        <div class="trace-card trace-det">
+          <h3><span class="trace-dot dot-emerald"></span>🧮 الطبقة الثانية: المحرك الحتمي (Python + Pydantic)</h3>
           <div id="detBox" class="card-body muted">الأسعار، العربون، المخزون (BOM)، وسعة الفرن تحسب حتمياً هنا بدون أي صلاحية للـ LLM.</div>
         </div>
 
-        <div class="trace-card">
-          <h3>🛡️ حزمة الأدلة والتحقق (Evidence &amp; Verification)</h3>
+        <div class="trace-card trace-evidence">
+          <h3><span class="trace-dot dot-teal"></span>🛡️ حزمة الأدلة والتحقق (Evidence &amp; Verification)</h3>
           <div id="evidenceBox" class="card-body muted">ستظهر هنا الحقائق الموثقة (fact_ledger)، فحص الجاهزية، وتقرير التحقق بعد التنفيذ.</div>
         </div>
 
-        <div class="trace-card">
-          <h3>🔗 خطوات التنفيذ وبث SSE الحي (LangGraph + SHA-256)</h3>
+        <div class="trace-card trace-steps">
+          <div class="trace-card-head">
+            <h3><span class="trace-dot dot-amber"></span>🔗 خطوات التنفيذ وبث SSE الحي (LangGraph + SHA-256)</h3>
+            <span class="live-pill">LIVE</span>
+          </div>
           <div id="stepsBox" class="card-body muted">لم يتم تنفيذ مسار بعد.</div>
-          <div id="sseLiveBox" class="sse-feed muted"></div>
+          <div id="sseLiveBox" class="sse-feed muted" aria-label="SSE Live Stream"></div>
         </div>
       </div>
     </section>
 
-    <!-- RIGHT PANEL: OWNER HITL CARD & VERIFIABLE ARTIFACTS -->
-    <section class="panel" aria-label="Owner HITL Approval">
+    <!-- PANEL 3: OWNER HITL CARD & VERIFIABLE ARTIFACTS -->
+    <section class="panel panel-hitl" aria-label="Owner HITL Approval">
       <div class="panel-header">
-        <h2>٣. بطاقة موافقة المالك (Durable HITL)</h2>
+        <div class="panel-title-group">
+          <span class="panel-step">٣</span>
+          <h2>بطاقة موافقة المالك <span class="panel-sub-tag">Durable HITL</span></h2>
+        </div>
         <span id="hitlStatusBadge" class="badge badge-neutral">لا يوجد انتظار</span>
       </div>
 
@@ -141,20 +196,22 @@
       </div>
 
       <div id="verifiedOutputsBox" class="outputs-box">
-        <div class="section-label">المخرجات الموثقة (MCP Servers &amp; Effects):</div>
+        <div class="section-label">المخرجات الموثقة (MCP Servers &amp; Effects)</div>
         <div id="invoiceLinkBox" class="invoice-banner hidden"></div>
 
-        <div class="tabs">
-          <button class="tab-btn active" data-tab="orders" type="button">الطلبيات (Sheets)</button>
-          <button class="tab-btn" data-tab="calendar" type="button">الفرن (Calendar)</button>
-          <button class="tab-btn" data-tab="telegram" type="button">تيليجرام (Primary)</button>
-          <button class="tab-btn" data-tab="outbox" type="button">واتساب (Outbox)</button>
-          <button class="tab-btn" data-tab="effects" type="button">الآثار (Effects)</button>
+        <div class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="orders" type="button" role="tab" aria-selected="true">الطلبيات (Sheets)</button>
+          <button class="tab-btn" data-tab="calendar" type="button" role="tab" aria-selected="false">الفرن (Calendar)</button>
+          <button class="tab-btn" data-tab="telegram" type="button" role="tab" aria-selected="false">تيليجرام (Primary)</button>
+          <button class="tab-btn" data-tab="outbox" type="button" role="tab" aria-selected="false">واتساب (Outbox)</button>
+          <button class="tab-btn" data-tab="effects" type="button" role="tab" aria-selected="false">الآثار (Effects)</button>
         </div>
         <div id="recordsContent" class="records-list">جاري التحميل...</div>
       </div>
     </section>
   </main>
+
+  <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
 
   <script src="/static/console/app.js"></script>
 </body>
