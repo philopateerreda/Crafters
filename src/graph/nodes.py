@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import html
+import re
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -12,7 +14,11 @@ from langgraph.types import interrupt
 from contracts.mcp_contracts import (
     BookOvenSlotRequest,
     DeductInventoryRequest,
+    FinalizeTelegramCardRequest,
     GenerateInvoiceRequest,
+    SendTelegramCardRequest,
+    SendTelegramDocumentRequest,
+    SendTelegramTextRequest,
     SendWhatsAppCardRequest,
     SendWhatsAppDocumentRequest,
     SendWhatsAppTextRequest,
@@ -34,6 +40,13 @@ from contracts.schemas import (
     System2ExtractionResult,
 )
 from src.audit.ledger import AuditLedger
+from src.channels.cards import (
+    _build_considered_line,
+    render_finalized_card_html,
+    render_telegram_approval_card_html,
+    telegram_card_keyboard,
+)
+from src.channels.privacy import PseudonymService
 from src.config import Settings
 from src.engine.inventory import InventoryEngine
 from src.engine.menu_matcher import MenuMatcher
@@ -187,6 +200,16 @@ class MicroCraftNodes:
         text = state.get("raw_input_text", "")
         triage = self.s1_router.classify(text)
         policy = evaluate_routing_policy(triage, text)
+        is_owner = bool(state.get("is_owner")) or (
+            state.get("customer_phone") == self.settings.owner_whatsapp_number
+        )
+        if policy.route == "OWNER_OPS" and state.get("channel") in {"telegram", "whatsapp"} and not is_owner:
+            policy = policy.model_copy(
+                update={
+                    "route": "CHITCHAT_REPLY",
+                    "reasons": [*policy.reasons, "owner_ops_blocked_non_owner"],
+                }
+            )
 
         audit_hashes = list(state.get("audit_hashes") or [])
         rec = self.ledger.append(
@@ -346,6 +369,8 @@ class MicroCraftNodes:
             summary_en=summary_en,
             inventory=agg,
             procurement_items=agg.shortages,
+            channel=state.get("channel", "whatsapp"),  # type: ignore[arg-type]
+            plan_trace_summary="system1_triage → owner_ops_aggregate",
             created_at=now_iso,
         )
 
@@ -421,12 +446,14 @@ class MicroCraftNodes:
             thread_id=state["thread_id"],
             card_type=card_type,
             customer_phone=state["customer_phone"],
-            customer_name=state.get("customer_name") or "عميل واتساب",
+            customer_name=state.get("customer_name") or "عميل",
             allergy_banner=allergy_banner,
             summary_ar=summary_ar,
             summary_en=summary_en,
             existing_order_id=existing_order_id,
             existing_deposit_jod=existing_deposit,
+            channel=state.get("channel", "whatsapp"),  # type: ignore[arg-type]
+            plan_trace_summary="system1_triage → prepare_escalation",
             created_at=datetime.now(UTC).isoformat(),
         )
 
@@ -685,13 +712,32 @@ class MicroCraftNodes:
             f"Deposit: {pricing.deposit_required_jod:.2f} JOD | Slot OK: {oven_slot.available}"
         )
 
+        verified_existing_order_id: str | None = None
+        if ext.target_order_id:
+            owner_last = await self.gateway.read_customer_last_order(state["customer_phone"])
+            if owner_last and owner_last.get("order_id") == ext.target_order_id:
+                verified_existing_order_id = ext.target_order_id
+
+        trace_steps = [str(e.get("step", "")) for e in (state.get("trace_events") or []) if e.get("step")]
+        trace_steps.append("deterministic_engine")
+        considered_summary = ""
+        chosen_t = oven_slot.requested_slot_start[11:16] if len(oven_slot.requested_slot_start) >= 16 else oven_slot.requested_slot_start
+        if oven_slot.available:
+            considered_summary = f"تم اختيار {chosen_t} (متاح)"
+        else:
+            considered_summary = f"المطلوب {chosen_t} غير متاح ({oven_slot.conflict_reason or 'تعارض'})"
+            if oven_slot.suggested_slots:
+                alts = "، ".join(s.get("slot_start", "")[11:16] for s in oven_slot.suggested_slots[:2] if s.get("slot_start"))
+                if alts:
+                    considered_summary += f"؛ بدائل: {alts}"
+
         card = OwnerApprovalCard(
             approval_id=f"ORD-{uuid.uuid4().hex[:8].upper()}",
             run_id=state["run_id"],
             thread_id=state["thread_id"],
             card_type=card_type,
             customer_phone=state["customer_phone"],
-            customer_name=state.get("customer_name") or "عميل واتساب",
+            customer_name=state.get("customer_name") or "عميل",
             allergy_banner=allergy_banner,
             security_banner=security_banner,
             summary_ar=summary_ar,
@@ -700,9 +746,13 @@ class MicroCraftNodes:
             pricing=pricing,
             inventory=inv_check,
             oven_slot=oven_slot,
-            existing_order_id=ext.target_order_id,
+            existing_order_id=verified_existing_order_id,
             delivery_mode=ext.delivery_mode,
             delivery_zone=zone.name_ar if zone else None,
+            channel=state.get("channel", "whatsapp"),  # type: ignore[arg-type]
+            considered_summary=considered_summary,
+            plan_trace_summary=" → ".join(trace_steps),
+            missing_info=unmatched,
             created_at=datetime.now(UTC).isoformat(),
         )
 
@@ -747,6 +797,40 @@ class MicroCraftNodes:
             ],
         }
 
+    async def _finalize_telegram_card_if_sent(
+        self,
+        card: OwnerApprovalCard,
+        status_label: str,
+        actor: str,
+        note: str | None = None,
+    ) -> None:
+        if card.channel != "telegram":
+            return
+        rec = self.ledger.get_dispatch_record(card.run_id)
+        if not rec or not rec.get("delivery_message_id") or not rec.get("owner_target"):
+            return
+        updated_html = render_finalized_card_html(
+            card, status_label=status_label, actor=actor, note=note
+        )
+        await self.gateway.finalize_telegram_approval_card(
+            FinalizeTelegramCardRequest(
+                chat_id=str(rec["owner_target"]),
+                message_id=str(rec["delivery_message_id"]),
+                updated_html=updated_html,
+                thread_id=card.thread_id,
+            )
+        )
+
+    def _resolve_telegram_customer_chat_id(
+        self, state: MicroCraftState, card: OwnerApprovalCard
+    ) -> str | None:
+        chat_id = state.get("chat_id")
+        if chat_id:
+            return str(chat_id)
+        return PseudonymService(self.ledger, self.settings).lookup_chat_id_by_ref(
+            "telegram", card.customer_phone
+        )
+
     async def dispatch_approval_card_node(self, state: MicroCraftState) -> dict[str, Any]:
         """HITL Node 1: Idempotently dispatch Owner Approval Card (guarded by run_id in SQLite)."""
         card = OwnerApprovalCard.model_validate(state["approval_card"])
@@ -755,6 +839,9 @@ class MicroCraftNodes:
             approval_id=card.approval_id,
             thread_id=card.thread_id,
             card_payload=card.model_dump(),
+            channel=card.channel,
+            card_version=card.card_version,
+            supersedes_approval_id=card.supersedes_approval_id,
         )
 
         dispatches = list(state.get("whatsapp_dispatches") or [])
@@ -762,18 +849,45 @@ class MicroCraftNodes:
         pending_reply = state.get("customer_reply") or ""
 
         if is_first_dispatch:
-            header = f"طلب موافقة مالك ({card.approval_id})"
-            card_resp = await self.gateway.send_interactive_approval_card(
-                SendWhatsAppCardRequest(
-                    to_phone=self.settings.owner_whatsapp_number,
-                    approval_id=card.approval_id,
-                    run_id=card.run_id,
-                    thread_id=card.thread_id,
-                    header_text=header,
-                    body_text=card.summary_ar,
+            if card.channel == "telegram":
+                owner_chat_id = (
+                    PseudonymService(self.ledger, self.settings).resolve_owner_telegram_chat_id()
+                    or "telegram_owner_mirror"
                 )
-            )
-            dispatches.append(card_resp)
+                body_html = render_telegram_approval_card_html(card)
+                buttons = telegram_card_keyboard(card.approval_id)
+                card_resp = await self.gateway.send_telegram_approval_card(
+                    SendTelegramCardRequest(
+                        chat_id=owner_chat_id,
+                        approval_id=card.approval_id,
+                        run_id=card.run_id,
+                        thread_id=card.thread_id,
+                        body_html=body_html,
+                        buttons=buttons,
+                    )
+                )
+                self.ledger.record_card_delivery(
+                    card.run_id, owner_chat_id, str(card_resp.get("message_id", ""))
+                )
+                dispatches.append(card_resp)
+            else:
+                header = f"طلب موافقة مالك ({card.approval_id})"
+                card_resp = await self.gateway.send_interactive_approval_card(
+                    SendWhatsAppCardRequest(
+                        to_phone=self.settings.owner_whatsapp_number,
+                        approval_id=card.approval_id,
+                        run_id=card.run_id,
+                        thread_id=card.thread_id,
+                        header_text=header,
+                        body_text=card.summary_ar,
+                    )
+                )
+                self.ledger.record_card_delivery(
+                    card.run_id,
+                    self.settings.owner_whatsapp_number,
+                    str(card_resp.get("message_id", "")),
+                )
+                dispatches.append(card_resp)
 
             if card.card_type != "owner_ops_procurement":
                 audio_bytes, audio_mime = self._turn_audio(state)
@@ -804,7 +918,12 @@ class MicroCraftNodes:
                 run_id=card.run_id,
                 event_type="hitl_card_dispatched",
                 actor="hitl_dispatcher",
-                payload={"approval_id": card.approval_id, "card_type": card.card_type},
+                payload={
+                    "approval_id": card.approval_id,
+                    "card_type": card.card_type,
+                    "card_version": card.card_version,
+                    "channel": card.channel,
+                },
             )
             audit_hashes.append(rec.entry_hash)
 
@@ -818,6 +937,7 @@ class MicroCraftNodes:
                 {
                     "step": "dispatch_approval_card",
                     "approval_id": card.approval_id,
+                    "card_version": card.card_version,
                     "first_dispatch": is_first_dispatch,
                 }
             ],
@@ -835,12 +955,171 @@ class MicroCraftNodes:
                     "step": "await_owner_decision",
                     "action": decision.action,
                     "decided_by": decision.decided_by,
+                    "recompute_only": decision.recompute_only,
+                }
+            ],
+        }
+
+    async def recompute_hitl_patch_node(self, state: MicroCraftState) -> dict[str, Any]:
+        """Recompute order deterministically after an owner ForceReply/PlanPatch edit and emit v+1 card."""
+        old_card = OwnerApprovalCard.model_validate(state["approval_card"])
+        decision = OwnerDecision.model_validate(state["owner_decision"])
+
+        self.ledger.supersede_hitl_card(old_card.approval_id)
+        next_version = old_card.card_version + 1
+        base_approval = old_card.approval_id.split("-v")[0]
+        base_run = old_card.run_id.split("-v")[0]
+        new_approval_id = f"{base_approval}-v{next_version}"
+        new_run_id = f"{base_run}-v{next_version}"
+
+        await self._finalize_telegram_card_if_sent(
+            old_card,
+            status_label=f"مستبدلة بنسخة أحدث (v{next_version})",
+            actor=decision.decided_by,
+            note=decision.edit_instruction or decision.edited_notes,
+        )
+
+        # Deterministic quantity patch if owner specified a quantity in ForceReply
+        updated_lines = list(old_card.lines)
+        instr = (decision.edit_instruction or "").strip()
+        qty_match = re.search(r"(?:الكمية|كمية|خليهم|خليها|qty)\s*[:=]?\s*(\d+(?:\.\d+)?)", instr, re.IGNORECASE)
+        if qty_match and updated_lines:
+            new_qty = float(qty_match.group(1))
+            if new_qty > 0:
+                first = updated_lines[0]
+                updated_lines[0] = first.model_copy(
+                    update={
+                        "quantity": new_qty,
+                        "line_total_jod": round(first.unit_price_jod * new_qty, 2),
+                    }
+                )
+
+        delivery_mode = decision.edited_delivery_mode or old_card.delivery_mode
+        zone_obj = self.menu_matcher.match_zone(old_card.delivery_zone) if old_card.delivery_zone else None
+        if delivery_mode == "pickup":
+            zone_obj = self.menu_matcher.get_zone("PICKUP")
+
+        pricing = (
+            PricingEngine.calculate(updated_lines, delivery_mode, zone_obj)
+            if updated_lines
+            else old_card.pricing
+        )
+        if pricing is not None and (
+            decision.edited_total_jod is not None or decision.edited_deposit_jod is not None
+        ):
+            new_total = (
+                decision.edited_total_jod
+                if decision.edited_total_jod is not None
+                else pricing.total_jod
+            )
+            new_dep = (
+                decision.edited_deposit_jod
+                if decision.edited_deposit_jod is not None
+                else pricing.deposit_required_jod
+            )
+            pricing = pricing.model_copy(
+                update={
+                    "total_jod": round(new_total, 2),
+                    "deposit_required_jod": round(new_dep, 2),
+                    "remaining_on_delivery_jod": round(max(0.0, new_total - new_dep), 2),
+                    "discount_applied_jod": round(max(0.0, pricing.total_jod - new_total), 2),
+                }
+            )
+
+        stock = await self.gateway.read_inventory()
+        inv_check = (
+            self.inventory_engine.check_bom(updated_lines, current_stock=stock)
+            if updated_lines
+            else old_card.inventory
+        )
+        oven_slot = old_card.oven_slot
+        if updated_lines:
+            bookings = await self.gateway.list_oven_bookings()
+            cat_lookup = {item.item_id: item for item in self.menu_matcher.catalog}
+            date_arg = decision.edited_slot_start[:10] if decision.edited_slot_start else (
+                old_card.oven_slot.requested_slot_start[:10] if old_card.oven_slot else None
+            )
+            time_arg = decision.edited_slot_start[11:16] if decision.edited_slot_start and len(decision.edited_slot_start) >= 16 else (
+                old_card.oven_slot.requested_slot_start[11:16] if old_card.oven_slot else None
+            )
+            oven_slot = self.scheduler.evaluate_slot(
+                lines=updated_lines,
+                catalog_lookup=cat_lookup,
+                date_raw=date_arg,
+                time_raw=time_arg,
+                existing_bookings=bookings,
+            )
+
+        items_summary = "، ".join(f"{line.quantity:g}x {line.name_ar}" for line in updated_lines)
+        summary_ar = old_card.summary_ar
+        if pricing is not None and oven_slot is not None:
+            summary_ar = (
+                f"العميل: {old_card.customer_name} ({old_card.customer_phone})\n"
+                f"الأصناف: {items_summary}\n"
+                f"التسليم: {zone_obj.name_ar if zone_obj else delivery_mode}\n"
+                f"الموعد: {oven_slot.requested_slot_start}\n"
+                f"الإجمالي: {pricing.total_jod:.2f} د.أ | العربون: {pricing.deposit_required_jod:.2f} د.أ\n"
+                f"تعديل المالك: {decision.edited_notes or instr}"
+            )
+
+        new_card = old_card.model_copy(
+            update={
+                "approval_id": new_approval_id,
+                "run_id": new_run_id,
+                "card_version": next_version,
+                "supersedes_approval_id": old_card.approval_id,
+                "lines": updated_lines,
+                "pricing": pricing,
+                "inventory": inv_check,
+                "oven_slot": oven_slot,
+                "delivery_mode": delivery_mode,
+                "delivery_zone": zone_obj.name_ar if zone_obj else old_card.delivery_zone,
+                "summary_ar": summary_ar,
+                "considered_summary": _build_considered_line(
+                    old_card.model_copy(update={"oven_slot": oven_slot})
+                ),
+                "plan_trace_summary": (old_card.plan_trace_summary or "") + f" → patch_v{next_version}",
+                "created_at": datetime.now(UTC).isoformat(),
+            }
+        )
+
+        audit_hashes = list(state.get("audit_hashes") or [])
+        rec = self.ledger.append(
+            thread_id=old_card.thread_id,
+            run_id=new_run_id,
+            event_type="hitl_card_superseded_and_recomputed",
+            actor=decision.decided_by,
+            payload={
+                "old_approval_id": old_card.approval_id,
+                "new_approval_id": new_approval_id,
+                "card_version": next_version,
+                "edit_instruction": instr,
+            },
+        )
+        audit_hashes.append(rec.entry_hash)
+
+        return {
+            "run_id": new_run_id,
+            "matched_lines": [line.model_dump() for line in updated_lines],
+            "pricing": pricing.model_dump() if pricing else state.get("pricing"),
+            "inventory_check": inv_check.model_dump() if inv_check else state.get("inventory_check"),
+            "oven_slot": oven_slot.model_dump() if oven_slot else state.get("oven_slot"),
+            "approval_card": new_card.model_dump(),
+            "hitl_dispatched": False,
+            "owner_decision": None,
+            "audit_hashes": audit_hashes,
+            "trace_events": [
+                {
+                    "step": "recompute_hitl_patch",
+                    "old_approval_id": old_card.approval_id,
+                    "new_approval_id": new_approval_id,
+                    "card_version": next_version,
                 }
             ],
         }
 
     async def execute_approved_writes_node(self, state: MicroCraftState) -> dict[str, Any]:
-        """Execute post-approval MCP writes (Sheets, Calendar, Arabic PDF Invoice, WhatsApp)."""
+        """Execute post-approval MCP writes (Sheets, Calendar, Arabic PDF Invoice, Telegram/WhatsApp)."""
         card = OwnerApprovalCard.model_validate(state["approval_card"])
         decision = OwnerDecision.model_validate(state["owner_decision"])
         self.ledger.mark_hitl_decision(card.run_id, decision.model_dump())
@@ -863,14 +1142,31 @@ class MicroCraftNodes:
                 estimated_cost=est_cost,
                 approved=True,
             )
-            wa_res = await self.gateway.send_text_message(
-                SendWhatsAppTextRequest(
-                    to_phone=self.settings.owner_whatsapp_number,
-                    body=f"{reply}\n{card.summary_ar}",
-                    thread_id=card.thread_id,
+            if card.channel == "telegram":
+                owner_chat = (
+                    PseudonymService(self.ledger, self.settings).resolve_owner_telegram_chat_id()
+                    or "telegram_owner_mirror"
                 )
-            )
-            dispatches.append(wa_res)
+                tg_res = await self.gateway.send_telegram_text(
+                    SendTelegramTextRequest(
+                        chat_id=owner_chat,
+                        text=html.escape(f"{reply}\n{card.summary_ar}"),
+                        thread_id=card.thread_id,
+                    )
+                )
+                dispatches.append(tg_res)
+                await self._finalize_telegram_card_if_sent(
+                    card, status_label="معتمد ومنفذ ✅", actor=decision.decided_by
+                )
+            else:
+                wa_res = await self.gateway.send_text_message(
+                    SendWhatsAppTextRequest(
+                        to_phone=self.settings.owner_whatsapp_number,
+                        body=f"{reply}\n{card.summary_ar}",
+                        thread_id=card.thread_id,
+                    )
+                )
+                dispatches.append(wa_res)
             rec = self.ledger.append(
                 thread_id=card.thread_id,
                 run_id=card.run_id,
@@ -917,14 +1213,29 @@ class MicroCraftNodes:
             reply = self.s2_responder.format_post_decision_customer_reply(
                 card=card, decision=decision, final_pricing=None
             )
-            wa_res = await self.gateway.send_text_message(
-                SendWhatsAppTextRequest(
-                    to_phone=card.customer_phone,
-                    body=reply,
-                    thread_id=card.thread_id,
+            if card.channel == "telegram":
+                cust_chat = self._resolve_telegram_customer_chat_id(state, card)
+                if cust_chat:
+                    tg_res = await self.gateway.send_telegram_text(
+                        SendTelegramTextRequest(
+                            chat_id=cust_chat,
+                            text=html.escape(reply),
+                            thread_id=card.thread_id,
+                        )
+                    )
+                    dispatches.append(tg_res)
+                await self._finalize_telegram_card_if_sent(
+                    card, status_label="معتمد ومنفذ ✅", actor=decision.decided_by
                 )
-            )
-            dispatches.append(wa_res)
+            else:
+                wa_res = await self.gateway.send_text_message(
+                    SendWhatsAppTextRequest(
+                        to_phone=card.customer_phone,
+                        body=reply,
+                        thread_id=card.thread_id,
+                    )
+                )
+                dispatches.append(wa_res)
             rec = self.ledger.append(
                 thread_id=card.thread_id,
                 run_id=card.run_id,
@@ -1052,23 +1363,50 @@ class MicroCraftNodes:
             final_pricing=final_pricing,
             invoice_url=invoice_res["pdf_url"],
         )
-        wa_txt = await self.gateway.send_text_message(
-            SendWhatsAppTextRequest(
-                to_phone=card.customer_phone,
-                body=reply,
-                thread_id=card.thread_id,
+        if card.channel == "telegram":
+            cust_chat = self._resolve_telegram_customer_chat_id(state, card)
+            if cust_chat:
+                tg_txt = await self.gateway.send_telegram_text(
+                    SendTelegramTextRequest(
+                        chat_id=cust_chat,
+                        text=html.escape(reply),
+                        thread_id=card.thread_id,
+                    )
+                )
+                tg_doc = await self.gateway.send_telegram_document(
+                    SendTelegramDocumentRequest(
+                        chat_id=cust_chat,
+                        document_path=invoice_res["pdf_path"],
+                        caption=html.escape(f"فاتورة طلب رقم {order_id}"),
+                        filename=f"{order_id}.pdf",
+                        thread_id=card.thread_id,
+                    )
+                )
+                dispatches.extend([tg_txt, tg_doc])
+            await self._finalize_telegram_card_if_sent(
+                card,
+                status_label="معتمد ومنفذ ✅",
+                actor=decision.decided_by,
+                note=f"رقم الطلب: {order_id}",
             )
-        )
-        wa_doc = await self.gateway.send_document_media(
-            SendWhatsAppDocumentRequest(
-                to_phone=card.customer_phone,
-                document_path=invoice_res["pdf_path"],
-                caption=f"فاتورة طلب رقم {order_id}",
-                filename=f"{order_id}.pdf",
-                thread_id=card.thread_id,
+        else:
+            wa_txt = await self.gateway.send_text_message(
+                SendWhatsAppTextRequest(
+                    to_phone=card.customer_phone,
+                    body=reply,
+                    thread_id=card.thread_id,
+                )
             )
-        )
-        dispatches.extend([wa_txt, wa_doc])
+            wa_doc = await self.gateway.send_document_media(
+                SendWhatsAppDocumentRequest(
+                    to_phone=card.customer_phone,
+                    document_path=invoice_res["pdf_path"],
+                    caption=f"فاتورة طلب رقم {order_id}",
+                    filename=f"{order_id}.pdf",
+                    thread_id=card.thread_id,
+                )
+            )
+            dispatches.extend([wa_txt, wa_doc])
 
         rec = self.ledger.append(
             thread_id=card.thread_id,
@@ -1120,18 +1458,43 @@ class MicroCraftNodes:
                 estimated_cost=0.0,
                 approved=False,
             )
+            if card.channel == "telegram":
+                await self._finalize_telegram_card_if_sent(
+                    card,
+                    status_label="مرفوض ❌",
+                    actor=decision.decided_by,
+                    note=decision.owner_reason,
+                )
         else:
             reply = self.s2_responder.format_post_decision_customer_reply(
                 card=card, decision=decision, final_pricing=None
             )
-            wa_res = await self.gateway.send_text_message(
-                SendWhatsAppTextRequest(
-                    to_phone=card.customer_phone,
-                    body=reply,
-                    thread_id=card.thread_id,
+            if card.channel == "telegram":
+                cust_chat = self._resolve_telegram_customer_chat_id(state, card)
+                if cust_chat:
+                    tg_res = await self.gateway.send_telegram_text(
+                        SendTelegramTextRequest(
+                            chat_id=cust_chat,
+                            text=html.escape(reply),
+                            thread_id=card.thread_id,
+                        )
+                    )
+                    dispatches.append(tg_res)
+                await self._finalize_telegram_card_if_sent(
+                    card,
+                    status_label="مرفوض ❌",
+                    actor=decision.decided_by,
+                    note=decision.owner_reason,
                 )
-            )
-            dispatches.append(wa_res)
+            else:
+                wa_res = await self.gateway.send_text_message(
+                    SendWhatsAppTextRequest(
+                        to_phone=card.customer_phone,
+                        body=reply,
+                        thread_id=card.thread_id,
+                    )
+                )
+                dispatches.append(wa_res)
 
         rec = self.ledger.append(
             thread_id=card.thread_id,

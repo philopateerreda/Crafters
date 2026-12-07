@@ -1,6 +1,6 @@
 # MicroCraft ("من الفويس إلى الطلبية") — Automated 200-Case Evaluation Report
 
-- **Timestamp (UTC):** 2026-12-02T19:06:15.343420+00:00
+- **Timestamp (UTC):** 2026-12-07T17:31:02.187561+00:00
 - **Dataset:** `data/synthetic/eval_dataset_200.jsonl` (200 synthetic Jordanian cases, 0 real PII)
 - **System 1 Backend:** `arabic_rule_router`
 
@@ -17,7 +17,7 @@
 - **Intent Accuracy:** `97.00%`
 - **Brier Score:** `0.00471`
 - **Expected Calibration Error (ECE):** `0.05884`
-- **Mean Latency:** `0.10 ms` | **P95 Latency:** `0.10 ms`
+- **Mean Latency:** `0.11 ms` | **P95 Latency:** `0.16 ms`
 
 ### Reliability Bins
 | Confidence Bin | Count | Avg Confidence | Accuracy |

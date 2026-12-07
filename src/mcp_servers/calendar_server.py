@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 from datetime import UTC, datetime
@@ -38,7 +39,7 @@ class CalendarBackend:
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS oven_bookings (
@@ -78,7 +79,7 @@ class CalendarBackend:
 
     def list_bookings(self) -> list[dict[str, Any]]:
         """List all active oven bookings from local mirror."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM oven_bookings WHERE status = 'confirmed' ORDER BY slot_start ASC"
             ).fetchall()
@@ -148,7 +149,7 @@ class CalendarBackend:
         elif not self.settings.local_fallback:
             raise RuntimeError("Google Calendar credentials missing and LOCAL_FALLBACK=false")
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO oven_bookings (
@@ -181,7 +182,7 @@ class CalendarBackend:
 
     def cancel_oven_slot(self, order_id: str) -> bool:
         """Cancel an oven booking in local mirror (called only after Owner approval)."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             cur = conn.execute(
                 "UPDATE oven_bookings SET status = 'cancelled' WHERE order_id = ?",
                 (order_id,),

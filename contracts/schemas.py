@@ -26,8 +26,8 @@ RouteDecision = Literal[
     "CHITCHAT_REPLY",
 ]
 
-ChannelType = Literal["whatsapp", "console", "cli"]
-MessageKind = Literal["text", "audio"]
+ChannelType = Literal["telegram", "whatsapp", "console", "cli"]
+MessageKind = Literal["text", "audio", "command", "callback", "unsupported", "edited"]
 DeliveryMode = Literal["delivery", "pickup", "unknown"]
 OwnerDecisionAction = Literal["approve", "edit", "reject"]
 OrderStatus = Literal[
@@ -38,6 +38,30 @@ OrderStatus = Literal[
     "cancelled",
     "completed",
 ]
+
+
+class InboundMessage(BaseModel):
+    """Normalized inbound message across Telegram, WhatsApp, Console, and CLI adapters."""
+
+    channel: ChannelType
+    user_ref: str
+    chat_id: str
+    message_id: str
+    kind: MessageKind = "text"
+    text: str = ""
+    media_ref: str | None = None
+    timestamp: str = ""
+    reply_to: str | None = None
+    display_name: str = "عميل"
+    audio_filename: str | None = None
+    audio_bytes_b64: str | None = None
+    transcript_hint: str | None = None
+    stt_provider_override: str | None = None
+    callback_data: str | None = None
+    is_private: bool = True
+    is_owner: bool = False
+    thread_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class System1TriageResult(BaseModel):
@@ -251,6 +275,14 @@ class OwnerApprovalCard(BaseModel):
     actions: list[OwnerDecisionAction] = Field(
         default_factory=lambda: ["approve", "edit", "reject"]
     )
+    card_version: int = 1
+    supersedes_approval_id: str | None = None
+    channel: ChannelType = "whatsapp"
+    plan_id: str | None = None
+    evidence_bundle: dict[str, Any] | None = None
+    considered_summary: str | None = None
+    plan_trace_summary: str | None = None
+    missing_info: list[str] = Field(default_factory=list)
     created_at: str
 
 
@@ -263,6 +295,8 @@ class OwnerDecision(BaseModel):
     edited_slot_start: str | None = None
     edited_delivery_mode: DeliveryMode | None = None
     edited_notes: str | None = None
+    edit_instruction: str | None = None
+    recompute_only: bool = False
     owner_reason: str | None = None
     decided_by: str = "owner"
 

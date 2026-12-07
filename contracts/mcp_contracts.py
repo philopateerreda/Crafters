@@ -168,3 +168,62 @@ class SendWhatsAppMessageResponse(BaseModel):
     status: str
     backend: str
     dispatched_at: str
+
+
+class SendTelegramTextRequest(BaseModel):
+    """Send an HTML-escaped Telegram message via Bot API or local mirror."""
+
+    chat_id: str
+    text: str
+    thread_id: str
+    reply_to_message_id: int | None = None
+    force_reply: bool = False
+    parse_mode: str = "HTML"
+
+
+class SendTelegramDocumentRequest(BaseModel):
+    """Send an Arabic PDF invoice via Telegram sendDocument or local mirror."""
+
+    chat_id: str
+    document_path: str
+    caption: str
+    filename: str
+    thread_id: str
+
+
+class SendTelegramCardRequest(BaseModel):
+    """Send an interactive Approve/Edit/Reject HTML card to the owner on Telegram."""
+
+    chat_id: str
+    approval_id: str
+    run_id: str
+    thread_id: str
+    body_html: str
+    buttons: list[list[dict[str, str]]] = Field(default_factory=list)
+
+
+class FinalizeTelegramCardRequest(BaseModel):
+    """Edit a sent Telegram approval card after decision to show outcome and remove buttons."""
+
+    chat_id: str
+    message_id: str
+    updated_html: str
+    thread_id: str
+
+
+class AnswerTelegramCallbackRequest(BaseModel):
+    """Acknowledge a Telegram callback_query via answerCallbackQuery."""
+
+    callback_query_id: str
+    text: str = ""
+    show_alert: bool = False
+
+
+class SendTelegramMessageResponse(BaseModel):
+    """Telegram message or callback acknowledgement result."""
+
+    message_id: str
+    chat_id: str
+    status: str
+    backend: str
+    dispatched_at: str

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -42,7 +43,7 @@ class SheetsBackend:
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS inventory_stock (
@@ -96,7 +97,7 @@ class SheetsBackend:
         bom_path = self.settings.resolve_path(self.settings.recipes_bom_path)
         if bom_path.exists():
             engine = InventoryEngine.from_file(bom_path)
-            with self._connect() as conn:
+            with contextlib.closing(self._connect()) as conn, conn:
                 count = int(conn.execute("SELECT COUNT(*) FROM inventory_stock").fetchone()[0])
                 if count == 0:
                     for ing_id, meta in engine.ingredients_meta.items():
@@ -294,7 +295,7 @@ class SheetsBackend:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed reading Sheets Inventory tab (%s); using local mirror.", exc)
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT ingredient_id, available_qty FROM inventory_stock"
             ).fetchall()
@@ -302,7 +303,7 @@ class SheetsBackend:
 
     def read_customer_last_order(self, customer_phone: str) -> dict[str, Any] | None:
         """Fetch customer's most recent order (for repeat-last-order or cancel/edit)."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             row = conn.execute(
                 """
                 SELECT * FROM orders_mirror
@@ -317,7 +318,7 @@ class SheetsBackend:
 
     def list_orders(self, status: str | None = None) -> list[dict[str, Any]]:
         """List orders from SQLite mirror optionally filtered by status."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             if status:
                 rows = conn.execute(
                     "SELECT * FROM orders_mirror WHERE status = ? ORDER BY updated_at DESC",
@@ -358,7 +359,7 @@ class SheetsBackend:
         pricing_json = json.dumps(req.pricing.model_dump(), ensure_ascii=False)
         backend = "sqlite_local_mirror"
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO orders_mirror (
@@ -446,7 +447,7 @@ class SheetsBackend:
         low_alerts: list[str] = []
         deducted = 0
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             for item in req.requirements:
                 row = conn.execute(
                     "SELECT available_qty, reorder_threshold, name_ar FROM inventory_stock WHERE ingredient_id = ?",
@@ -480,7 +481,7 @@ class SheetsBackend:
     ) -> dict[str, Any]:
         """Persist an owner-approved procurement list."""
         now_iso = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO procurement_lists (

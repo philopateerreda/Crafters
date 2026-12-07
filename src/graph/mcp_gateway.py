@@ -8,9 +8,14 @@ from typing import Any
 from fastmcp import Client
 
 from contracts.mcp_contracts import (
+    AnswerTelegramCallbackRequest,
     BookOvenSlotRequest,
     DeductInventoryRequest,
+    FinalizeTelegramCardRequest,
     GenerateInvoiceRequest,
+    SendTelegramCardRequest,
+    SendTelegramDocumentRequest,
+    SendTelegramTextRequest,
     SendWhatsAppCardRequest,
     SendWhatsAppDocumentRequest,
     SendWhatsAppTextRequest,
@@ -21,6 +26,7 @@ from src.config import Settings, set_active_settings
 from src.mcp_servers.calendar_server import calendar_mcp
 from src.mcp_servers.invoice_server import invoice_mcp
 from src.mcp_servers.sheets_server import SheetsBackend, sheets_mcp
+from src.mcp_servers.telegram_server import telegram_mcp
 from src.mcp_servers.whatsapp_server import whatsapp_mcp
 
 
@@ -151,4 +157,33 @@ class MCPToolGateway:
     async def send_document_media(self, req: SendWhatsAppDocumentRequest) -> dict[str, Any]:
         async with Client(whatsapp_mcp) as client:
             res = await client.call_tool("send_document_media", {"request": req.model_dump()})
+            return dict(_extract_result(res))
+
+    async def send_telegram_text(self, req: SendTelegramTextRequest) -> dict[str, Any]:
+        async with Client(telegram_mcp) as client:
+            res = await client.call_tool("send_text_message", {"request": req.model_dump()})
+            return dict(_extract_result(res))
+
+    async def send_telegram_document(self, req: SendTelegramDocumentRequest) -> dict[str, Any]:
+        async with Client(telegram_mcp) as client:
+            res = await client.call_tool("send_document", {"request": req.model_dump()})
+            return dict(_extract_result(res))
+
+    async def send_telegram_approval_card(self, req: SendTelegramCardRequest) -> dict[str, Any]:
+        async with Client(telegram_mcp) as client:
+            res = await client.call_tool("send_approval_card", {"request": req.model_dump()})
+            return dict(_extract_result(res))
+
+    async def finalize_telegram_approval_card(
+        self, req: FinalizeTelegramCardRequest
+    ) -> dict[str, Any]:
+        async with Client(telegram_mcp) as client:
+            res = await client.call_tool("finalize_approval_card", {"request": req.model_dump()})
+            return dict(_extract_result(res))
+
+    async def answer_telegram_callback(
+        self, req: AnswerTelegramCallbackRequest
+    ) -> dict[str, Any]:
+        async with Client(telegram_mcp) as client:
+            res = await client.call_tool("answer_callback", {"request": req.model_dump()})
             return dict(_extract_result(res))

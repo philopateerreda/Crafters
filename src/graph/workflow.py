@@ -48,7 +48,10 @@ def _route_after_engine(state: MicroCraftState) -> str:
 
 
 def _route_after_hitl(state: MicroCraftState) -> str:
-    action = (state.get("owner_decision") or {}).get("action", "reject")
+    decision = state.get("owner_decision") or {}
+    action = decision.get("action", "reject")
+    if action == "edit" and decision.get("recompute_only"):
+        return "recompute_hitl_patch"
     if action in {"approve", "edit"}:
         return "execute_approved_writes"
     return "handle_rejected"
@@ -67,6 +70,7 @@ def build_state_graph(nodes: MicroCraftNodes) -> StateGraph:
     builder.add_node("deterministic_engine", nodes.deterministic_engine_node)
     builder.add_node("dispatch_approval_card", nodes.dispatch_approval_card_node)
     builder.add_node("await_owner_decision", nodes.await_owner_decision_node)
+    builder.add_node("recompute_hitl_patch", nodes.recompute_hitl_patch_node)
     builder.add_node("execute_approved_writes", nodes.execute_approved_writes_node)
     builder.add_node("handle_rejected", nodes.handle_rejected_node)
 
@@ -107,10 +111,12 @@ def build_state_graph(nodes: MicroCraftNodes) -> StateGraph:
         "await_owner_decision",
         _route_after_hitl,
         {
+            "recompute_hitl_patch": "recompute_hitl_patch",
             "execute_approved_writes": "execute_approved_writes",
             "handle_rejected": "handle_rejected",
         },
     )
+    builder.add_edge("recompute_hitl_patch", "dispatch_approval_card")
     builder.add_edge("execute_approved_writes", END)
     builder.add_edge("handle_rejected", END)
     return builder
@@ -166,6 +172,8 @@ class MicroCraftWorkflowEngine:
         transcript_hint: str | None = None,
         stt_provider_override: str | None = None,
         run_id: str | None = None,
+        chat_id: str | None = None,
+        is_owner: bool = False,
     ) -> dict[str, Any]:
         """Run a customer or owner turn through LangGraph until END or HITL interrupt()."""
         graph = await self._ensure_started()
@@ -176,6 +184,8 @@ class MicroCraftWorkflowEngine:
             "thread_id": thread_id,
             "run_id": run_id,
             "channel": channel,
+            "chat_id": chat_id,
+            "is_owner": is_owner,
             "message_kind": message_kind,
             "customer_phone": customer_phone,
             "customer_name": customer_name,
@@ -221,6 +231,41 @@ class MicroCraftWorkflowEngine:
         snapshot = await graph.aget_state(config)
         values = dict(snapshot.values) if snapshot and snapshot.values else {}
         return self._format_response(thread_id, values, interrupted=bool(snapshot.next))
+
+    async def clear_thread_draft(self, thread_id: str) -> None:
+        """Clear pending clarification/draft fields for `/reset` while keeping audit intact."""
+        graph = await self._ensure_started()
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await graph.aget_state(config)
+        if snapshot and snapshot.values:
+            await graph.aupdate_state(
+                config,
+                {
+                    "pending_clarification_state": None,
+                    "clarification_needed": False,
+                    "approval_card": None,
+                    "hitl_dispatched": False,
+                    "owner_decision": None,
+                },
+            )
+        self.nodes.ledger.expire_thread_pending_cards(thread_id, reason="reset")
+
+    async def purge_thread_checkpoints(self, thread_id: str) -> None:
+        """Delete LangGraph SQLite checkpoint/write rows for `/forget`."""
+        await self._ensure_started()
+        if self._conn is None:
+            return
+        for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+            cur = await self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            )
+            if await cur.fetchone():
+                await self._conn.execute(
+                    f"DELETE FROM {table} WHERE thread_id = ?",
+                    (thread_id,),
+                )
+        await self._conn.commit()
 
     @staticmethod
     def _format_response(

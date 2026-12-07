@@ -52,12 +52,33 @@ class Settings(BaseSettings):
     whisper_model_size: str = Field(default="base")
     stt_min_confidence: float = Field(default=0.55)
 
-    # Tier 3: System 2 LLM
+    # Tier 3: System 2 LLM & Agent Planner
     gemini_api_key: str = Field(default="")
     gemini_primary_model: str = Field(default="gemini-3.5-flash-lite")
     gemini_fallback_model: str = Field(default="gemini-3.8-flash")
+    gemini_planner_model: str = Field(default="gemini-3.5-flash-lite")
+    gemini_fallback_models: str = Field(default="gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash")
+    openjev_model: str = Field(default="openjev-latest")
 
-    # WhatsApp Cloud API
+    # Telegram Bot API (Primary Channel)
+    telegram_bot_token: str = Field(default="")
+    telegram_mode: str = Field(default="polling")
+    telegram_webhook_secret: str = Field(default="")
+    telegram_webhook_url: str = Field(default="")
+    telegram_api_base_url: str = Field(default="https://api.telegram.org")
+    owner_telegram_chat_id: str = Field(default="")
+    approval_reminder_min: int = Field(default=10, ge=1)
+    telegram_max_text_chars: int = Field(default=2000, ge=100)
+    telegram_rate_limit_per_min: int = Field(default=20, ge=1)
+    telegram_max_audio_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)
+    telegram_max_audio_duration_sec: int = Field(default=180, ge=5)
+
+    # Demo & Privacy
+    demo_mode: bool = Field(default=False)
+    demo_owner_code: str = Field(default="")
+    pseudonym_salt: str = Field(default="")
+
+    # WhatsApp Cloud API (Secondary Channel)
     whatsapp_api_version: str = Field(default="v21.0")
     whatsapp_phone_number_id: str = Field(default="")
     whatsapp_access_token: str = Field(default="")

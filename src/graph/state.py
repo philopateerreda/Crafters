@@ -13,6 +13,8 @@ class MicroCraftState(TypedDict, total=False):
     run_id: str
     turn_count: int
     channel: str
+    chat_id: str | None
+    is_owner: bool
     message_kind: str
     customer_phone: str
     customer_name: str

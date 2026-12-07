@@ -1,30 +1,44 @@
-"""FastAPI backend: Dual-Ingress WhatsApp Webhook + Arabic RTL Judge Console API."""
+"""FastAPI backend: Dual-Ingress Telegram + WhatsApp Webhooks + Arabic RTL Judge Console API."""
 
 from __future__ import annotations
 
 import base64
-import hashlib
 import hmac
 import json
 import logging
 import uuid
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from contracts.mcp_contracts import SendWhatsAppTextRequest
-from contracts.schemas import OwnerDecision
+from contracts.schemas import InboundMessage, OwnerDecision
+from src.channels.base import handle_inbound, resume_hitl_decision
+from src.channels.registry import ChannelRegistry
+from src.channels.telegram import TelegramAdapter, TelegramPoller
+from src.channels.whatsapp import WhatsAppAdapter, wa_audio_filename
 from src.config import PROJECT_ROOT, Settings, get_active_settings, set_active_settings
 from src.graph.workflow import MicroCraftWorkflowEngine
-from src.observability.tracing import configure_observability, get_tracer
+from src.mcp_servers.telegram_server import TelegramBackend, set_telegram_transport
+from src.observability.tracing import configure_observability, get_tracer, redact_secrets
 
 logger = logging.getLogger(__name__)
 STATIC_CONSOLE_DIR = Path(__file__).resolve().parent / "static" / "console"
+
+# Re-export for backward compatibility with existing tests
+_wa_audio_filename = wa_audio_filename
 
 
 class ConsoleMessageRequest(BaseModel):
@@ -38,16 +52,20 @@ class ConsoleMessageRequest(BaseModel):
 
 
 class HitlResumeRequest(BaseModel):
-    """Owner decision submitted via Judge Console or WhatsApp interactive reply."""
+    """Owner decision submitted via Judge Console or channel interactive reply."""
 
     thread_id: str
     decision: OwnerDecision
 
 
-def create_app(settings_override: Settings | None = None) -> FastAPI:
+def create_app(
+    settings_override: Settings | None = None,
+    telegram_transport: httpx.AsyncBaseTransport | httpx.BaseTransport | None = None,
+) -> FastAPI:
     """Application factory enabling clean isolated test instances."""
     settings = settings_override or get_active_settings()
     set_active_settings(settings)
+    set_telegram_transport(telegram_transport)
     configure_observability(settings)
     tracer = get_tracer("microcraft.api")
 
@@ -55,19 +73,62 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def lifespan(application: FastAPI):
         engine = MicroCraftWorkflowEngine(settings)
         await engine.startup()
+        registry = ChannelRegistry()
+        wa_adapter = WhatsAppAdapter(engine, settings)
+        tg_adapter = TelegramAdapter(engine, settings, transport=telegram_transport)
+        registry.register(wa_adapter)
+        registry.register(tg_adapter)
+        poller = TelegramPoller(tg_adapter, settings, registry=registry)
+
+        if (settings.telegram_bot_token or "").strip():
+            if settings.telegram_mode.lower() == "webhook":
+                if settings.telegram_webhook_url.strip() and settings.telegram_webhook_secret.strip():
+                    try:
+                        await tg_adapter.backend.set_webhook(
+                            url=settings.telegram_webhook_url.strip(),
+                            secret_token=settings.telegram_webhook_secret.strip(),
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Telegram setWebhook failed: %s", redact_secrets(str(exc)))
+            elif settings.telegram_mode.lower() == "polling":
+                await poller.start()
+
         application.state.settings = settings
         application.state.engine = engine
+        application.state.registry = registry
+        application.state.whatsapp_adapter = wa_adapter
+        application.state.telegram_adapter = tg_adapter
+        application.state.telegram_poller = poller
         try:
             yield
         finally:
+            await poller.stop()
             await engine.shutdown()
 
     application = FastAPI(
         title="MicroCraft (من الفويس إلى الطلبية)",
-        version="0.2.0",
-        description="WhatsApp voice-to-order AI agent for Jordanian home bakeries and kitchens",
+        version="0.3.0",
+        description="Voice-to-order AI agent for Jordanian home bakeries (Telegram primary + WhatsApp)",
         lifespan=lifespan,
     )
+
+    @application.exception_handler(Exception)
+    async def global_exception_boundary(request: Request, exc: Exception) -> JSONResponse:
+        trace_id = uuid.uuid4().hex[:8]
+        logger.exception(
+            "Unhandled API error [path=%s trace=%s]: %s",
+            request.url.path,
+            trace_id,
+            redact_secrets(str(exc)),
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "trace_id": trace_id,
+                "message_ar": f"عذراً، حدث خطأ غير متوقع. رمز المتابعة: {trace_id}",
+            },
+        )
 
     if STATIC_CONSOLE_DIR.exists():
         application.mount(
@@ -95,15 +156,27 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         eng = _engine(request)
         chain_ok, chain_count, chain_err = eng.nodes.ledger.verify_chain()
         pending = eng.nodes.ledger.list_pending_approvals()
+        tg_configured = bool((settings.telegram_bot_token or "").strip())
+        wa_configured = bool(settings.whatsapp_phone_number_id and settings.whatsapp_access_token)
+        google_sa = bool(
+            settings.google_service_account_json
+            and Path(settings.google_service_account_json).exists()
+        )
+        sheets_live = bool(google_sa and settings.google_sheets_spreadsheet_id)
         return {
             "status": "ok",
             "service": "microcraft",
             "local_fallback": settings.local_fallback,
             "strict_live_ai": settings.strict_live_ai,
             "system1_backend": settings.system1_backend,
-            "whatsapp_configured": bool(
-                settings.whatsapp_phone_number_id and settings.whatsapp_access_token
-            ),
+            "telegram_configured": tg_configured,
+            "telegram_mode": settings.telegram_mode,
+            "telegram_backend": "live" if tg_configured else "mirror",
+            "whatsapp_configured": wa_configured,
+            "whatsapp_backend": "live" if wa_configured else "mirror",
+            "sheets_backend": "live" if sheets_live else "mirror",
+            "calendar_backend": "live" if google_sa else "mirror",
+            "system_paused": eng.nodes.ledger.get_runtime_kv("system_paused") == "true",
             "audit_chain_valid": chain_ok,
             "audit_records": chain_count,
             "audit_error": chain_err,
@@ -126,6 +199,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def console_message(payload: ConsoleMessageRequest, request: Request) -> dict[str, Any]:
         eng = _engine(request)
         thread_id = payload.thread_id or f"console-{uuid.uuid4().hex[:10]}"
+        is_owner = payload.customer_phone == settings.owner_whatsapp_number
 
         with tracer.start_as_current_span("console_message") as span:
             span.set_attribute("thread_id", thread_id)
@@ -137,27 +211,37 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                 txt_path = audio_path.with_suffix(".txt")
                 hint = txt_path.read_text(encoding="utf-8").strip() if txt_path.exists() else None
                 audio_b64 = base64.b64encode(audio_path.read_bytes()).decode("ascii")
-                return await eng.process_message(
-                    thread_id=thread_id,
-                    customer_phone=payload.customer_phone,
-                    customer_name=payload.customer_name,
+                inbound = InboundMessage(
                     channel="console",
-                    message_kind="audio",
+                    user_ref=payload.customer_phone,
+                    chat_id=payload.customer_phone,
+                    message_id=f"console-{uuid.uuid4().hex[:8]}",
+                    kind="audio",
+                    timestamp=datetime.now(UTC).isoformat(),
+                    display_name=payload.customer_name,
                     audio_filename=safe_name,
                     audio_bytes_b64=audio_b64,
                     transcript_hint=hint,
+                    is_owner=is_owner,
+                    thread_id=thread_id,
                 )
+                return await handle_inbound(inbound, eng, registry=request.app.state.registry)
 
             if not payload.text.strip():
                 raise HTTPException(status_code=422, detail="Message text cannot be empty")
-            return await eng.process_message(
-                thread_id=thread_id,
-                customer_phone=payload.customer_phone,
-                customer_name=payload.customer_name,
-                text=payload.text,
+            inbound = InboundMessage(
                 channel="console",
-                message_kind="text",
+                user_ref=payload.customer_phone,
+                chat_id=payload.customer_phone,
+                message_id=f"console-{uuid.uuid4().hex[:8]}",
+                kind="command" if payload.text.strip().startswith("/") else "text",
+                text=payload.text,
+                timestamp=datetime.now(UTC).isoformat(),
+                display_name=payload.customer_name,
+                is_owner=is_owner,
+                thread_id=thread_id,
             )
+            return await handle_inbound(inbound, eng, registry=request.app.state.registry)
 
     @application.post("/api/console/audio")
     async def console_audio_upload(
@@ -173,17 +257,22 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         tid = thread_id or f"console-{uuid.uuid4().hex[:10]}"
         raw_bytes = await audio_file.read()
         audio_b64 = base64.b64encode(raw_bytes).decode("ascii")
-        return await eng.process_message(
-            thread_id=tid,
-            customer_phone=customer_phone,
-            customer_name=customer_name,
+        inbound = InboundMessage(
             channel="console",
-            message_kind="audio",
+            user_ref=customer_phone,
+            chat_id=customer_phone,
+            message_id=f"console-aud-{uuid.uuid4().hex[:8]}",
+            kind="audio",
+            timestamp=datetime.now(UTC).isoformat(),
+            display_name=customer_name,
             audio_filename=audio_file.filename or "voice.wav",
             audio_bytes_b64=audio_b64,
             transcript_hint=transcript_hint,
             stt_provider_override=stt_provider,
+            is_owner=(customer_phone == settings.owner_whatsapp_number),
+            thread_id=tid,
         )
+        return await handle_inbound(inbound, eng, registry=request.app.state.registry)
 
     @application.post("/api/hitl/resume")
     async def hitl_resume(payload: HitlResumeRequest, request: Request) -> dict[str, Any]:
@@ -191,16 +280,16 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         with tracer.start_as_current_span("hitl_resume") as span:
             span.set_attribute("thread_id", payload.thread_id)
             span.set_attribute("action", payload.decision.action)
-            state_before = await eng.get_thread_state(payload.thread_id)
-            if not state_before["interrupted"]:
+            claimed, result = await resume_hitl_decision(
+                eng, payload.thread_id, payload.decision, is_approval_id=False
+            )
+            if not claimed:
                 raise HTTPException(
                     status_code=409,
-                    detail=f"Thread {payload.thread_id} is not awaiting HITL approval",
+                    detail=result.get("detail")
+                    or f"Thread {payload.thread_id} is not awaiting HITL approval ({result.get('status')})",
                 )
-            return await eng.resume_hitl(
-                thread_id=payload.thread_id,
-                decision=payload.decision,
-            )
+            return result
 
     @application.get("/api/hitl/pending")
     async def hitl_pending(request: Request) -> list[dict[str, Any]]:
@@ -235,6 +324,14 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
         return WhatsAppBackend(settings).list_outbox(thread_id=thread_id)
 
+    @application.get("/api/telegram/outbox")
+    async def get_telegram_outbox(
+        request: Request, thread_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        return TelegramBackend(settings, transport=telegram_transport).list_outbox(
+            thread_id=thread_id
+        )
+
     @application.get("/api/audit-verify")
     async def verify_audit(request: Request) -> dict[str, Any]:
         ok, count, err = _engine(request).nodes.ledger.verify_chain()
@@ -250,13 +347,32 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Invoice PDF not found")
         return FileResponse(path=str(pdf_path), media_type="application/pdf", filename=safe_name)
 
+    @application.post("/webhook/telegram")
+    async def telegram_webhook(request: Request) -> dict[str, Any]:
+        expected_secret = (settings.telegram_webhook_secret or "").strip()
+        provided_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not expected_secret or not hmac.compare_digest(provided_secret, expected_secret):
+            raise HTTPException(status_code=403, detail="Invalid Telegram webhook secret token")
+
+        raw_body = await request.body()
+        try:
+            update = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON update payload") from exc
+
+        tg_adapter: TelegramAdapter = request.app.state.telegram_adapter
+        res = await tg_adapter.process_update(update, registry=request.app.state.registry)
+        return {"status": "ok", "result": res}
+
     @application.get("/webhook/whatsapp")
     async def whatsapp_verify(
         hub_mode: str = Query(default="", alias="hub.mode"),
         hub_verify_token: str = Query(default="", alias="hub.verify_token"),
         hub_challenge: str = Query(default="", alias="hub.challenge"),
     ) -> PlainTextResponse:
-        if hub_mode == "subscribe" and hub_verify_token == settings.whatsapp_verify_token:
+        if hub_mode == "subscribe" and hmac.compare_digest(
+            hub_verify_token, settings.whatsapp_verify_token
+        ):
             return PlainTextResponse(hub_challenge)
         raise HTTPException(status_code=403, detail="WhatsApp verification token mismatch")
 
@@ -264,6 +380,8 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     async def whatsapp_webhook(request: Request) -> dict[str, Any]:
         raw_body = await request.body()
         if settings.whatsapp_app_secret:
+            import hashlib
+
             sig = request.headers.get("X-Hub-Signature-256", "")
             expected = "sha256=" + hmac.new(
                 settings.whatsapp_app_secret.encode("utf-8"),
@@ -273,178 +391,17 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             if not hmac.compare_digest(sig, expected):
                 raise HTTPException(status_code=403, detail="Invalid WhatsApp webhook signature")
 
-        payload = json.loads(raw_body.decode("utf-8"))
-        eng = _engine(request)
-        processed: list[dict[str, Any]] = []
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid WhatsApp JSON payload") from exc
 
-        for entry in payload.get("entry", []):
-            for change in entry.get("changes", []):
-                value = change.get("value", {})
-                contacts = {
-                    c.get("wa_id"): c.get("profile", {}).get("name", "عميل واتساب")
-                    for c in value.get("contacts", [])
-                }
-                for msg in value.get("messages", []):
-                    msg_id = str(msg.get("id", "")).strip()
-                    sender = str(msg.get("from", "0790000010"))
-                    local_phone = (
-                        "0" + sender[3:]
-                        if sender.startswith("962") and len(sender) == 12
-                        else sender
-                    )
-                    sender_name = contacts.get(sender, "عميل واتساب")
-                    msg_type = msg.get("type", "text")
-
-                    if msg_id and not eng.nodes.ledger.claim_whatsapp_message(msg_id, local_phone):
-                        logger.info("Skipping duplicate WhatsApp message %s from %s", msg_id, local_phone)
-                        continue
-
-                    # Handle Owner interactive button/list click (approve:run_id / edit:run_id / reject:run_id)
-                    if msg_type == "interactive":
-                        interactive = msg.get("interactive", {})
-                        btn_reply = (
-                            interactive.get("button_reply")
-                            or interactive.get("list_reply")
-                            or {}
-                        )
-                        btn_id = str(btn_reply.get("id", ""))
-                        if ":" in btn_id:
-                            action_str, run_id = btn_id.split(":", 1)
-                            rec = eng.nodes.ledger.get_dispatch_record(run_id)
-                            if rec and action_str in {"approve", "reject"}:
-                                if rec.get("decision_status") != "pending":
-                                    await eng.nodes.gateway.send_text_message(
-                                        SendWhatsAppTextRequest(
-                                            to_phone=local_phone,
-                                            body=f"تمت معالجة البطاقة ({rec['approval_id']}) مسبقاً: {rec['decision_status']}.",
-                                            thread_id=rec["thread_id"],
-                                        )
-                                    )
-                                    continue
-                                res = await eng.resume_hitl(
-                                    thread_id=rec["thread_id"],
-                                    decision=OwnerDecision(
-                                        action=action_str,  # type: ignore[arg-type]
-                                        decided_by=f"owner_whatsapp:{local_phone}",
-                                    ),
-                                )
-                                processed.append(res)
-                                continue
-                            if rec and action_str == "edit":
-                                await eng.nodes.gateway.send_text_message(
-                                    SendWhatsAppTextRequest(
-                                        to_phone=local_phone,
-                                        body=(
-                                            f"لتعديل البطاقة {rec['approval_id']} (Run: {run_id}) "
-                                            "افتح لوحة التحكم /console لتطبيق التعديل أو الاعتماد."
-                                        ),
-                                        thread_id=rec["thread_id"],
-                                    )
-                                )
-                                continue
-
-                    thread_id = f"wa-{local_phone}"
-                    if msg_type == "text":
-                        text_body = str(msg.get("text", {}).get("body", ""))
-                        res = await eng.process_message(
-                            thread_id=thread_id,
-                            customer_phone=local_phone,
-                            customer_name=sender_name,
-                            text=text_body,
-                            channel="whatsapp",
-                            message_kind="text",
-                        )
-                        processed.append(res)
-                    elif msg_type == "audio":
-                        audio_meta = msg.get("audio", {})
-                        hint = str(audio_meta.get("transcript_hint", ""))
-                        b64_audio = audio_meta.get("bytes_b64")
-                        media_id = audio_meta.get("id")
-                        if not b64_audio and media_id and settings.whatsapp_access_token:
-                            b64_audio = await _download_whatsapp_media_b64(
-                                str(media_id),
-                                settings.whatsapp_api_version,
-                                settings.whatsapp_access_token,
-                            )
-                        if not b64_audio:
-                            if media_id:
-                                await eng.nodes.gateway.send_text_message(
-                                    SendWhatsAppTextRequest(
-                                        to_phone=local_phone,
-                                        body="عذراً، تعذّر تحميل الرسالة الصوتية حالياً. ممكن تعيد إرسالها أو تكتب طلبك نصاً؟",
-                                        thread_id=thread_id,
-                                    )
-                                )
-                                continue
-                            sample_wav = PROJECT_ROOT / "samples" / "canonical_voice_order.wav"
-                            b64_audio = base64.b64encode(sample_wav.read_bytes()).decode("ascii")
-                        res = await eng.process_message(
-                            thread_id=thread_id,
-                            customer_phone=local_phone,
-                            customer_name=sender_name,
-                            channel="whatsapp",
-                            message_kind="audio",
-                            audio_filename=_wa_audio_filename(audio_meta),
-                            audio_bytes_b64=b64_audio,
-                            transcript_hint=hint or None,
-                        )
-                        processed.append(res)
-                    else:
-                        await eng.nodes.gateway.send_text_message(
-                            SendWhatsAppTextRequest(
-                                to_phone=local_phone,
-                                body="أهلاً بك! نرجو إرسال رسالة نصية أو رسالة صوتية لطلبك أو استفسارك.",
-                                thread_id=thread_id,
-                            )
-                        )
-
-        return {"status": "ok", "processed_count": len(processed), "results": processed}
+        wa_adapter: WhatsAppAdapter = request.app.state.whatsapp_adapter
+        return await wa_adapter.process_webhook_payload(
+            payload, registry=request.app.state.registry
+        )
 
     return application
-
-
-def _wa_audio_filename(audio_meta: dict[str, Any]) -> str:
-    """Resolve an accurate audio filename extension from WhatsApp media metadata."""
-    explicit = str(audio_meta.get("filename") or "").strip()
-    if explicit:
-        return explicit
-    mime = str(audio_meta.get("mime_type") or "").lower()
-    if "ogg" in mime or "opus" in mime:
-        return "whatsapp_voice.ogg"
-    if "mpeg" in mime or "mp3" in mime:
-        return "whatsapp_voice.mp3"
-    if "mp4" in mime or "aac" in mime or "m4a" in mime:
-        return "whatsapp_voice.m4a"
-    if "webm" in mime:
-        return "whatsapp_voice.webm"
-    if "amr" in mime:
-        return "whatsapp_voice.amr"
-    return "whatsapp_voice.wav"
-
-
-async def _download_whatsapp_media_b64(
-    media_id: str,
-    api_version: str,
-    access_token: str,
-) -> str | None:
-    """Download incoming WhatsApp voice note bytes via Meta Graph API media endpoint."""
-    import httpx
-
-    headers = {"Authorization": f"Bearer {access_token}"}
-    meta_url = f"https://graph.facebook.com/{api_version}/{media_id}"
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            meta_resp = await client.get(meta_url, headers=headers)
-            meta_resp.raise_for_status()
-            download_url = meta_resp.json().get("url")
-            if not download_url:
-                return None
-            media_resp = await client.get(download_url, headers=headers)
-            media_resp.raise_for_status()
-            return base64.b64encode(media_resp.content).decode("ascii")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed downloading WhatsApp audio media %s: %s", media_id, exc)
-        return None
 
 
 app = create_app()

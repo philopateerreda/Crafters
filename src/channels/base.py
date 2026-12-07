@@ -1,0 +1,400 @@
+"""Shared channel protocol, HITL resume parity, and unified handle_inbound entrypoint."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from typing import TYPE_CHECKING, Any, Protocol
+
+from contracts.schemas import InboundMessage, OwnerDecision
+from src.channels.privacy import PseudonymService
+from src.observability.tracing import redact_secrets
+
+if TYPE_CHECKING:
+    from src.graph.workflow import MicroCraftWorkflowEngine
+
+logger = logging.getLogger(__name__)
+
+
+class ChannelAdapter(Protocol):
+    """Protocol implemented by every messaging channel adapter."""
+
+    channel_name: str
+
+    async def send_text(self, chat_id: str, text: str, *, thread_id: str) -> dict[str, Any]:
+        """Deliver a plain or escaped conversational reply to the user."""
+        ...
+
+
+async def resume_hitl_decision(
+    engine: MicroCraftWorkflowEngine,
+    identifier: str,
+    decision: OwnerDecision,
+    *,
+    is_approval_id: bool = False,
+) -> tuple[bool, dict[str, Any]]:
+    """Shared atomic HITL resume function used by Console (/api/hitl/resume), Telegram, and WhatsApp.
+
+    Returns (claimed_and_executed, payload_dict).
+    """
+    ledger = engine.nodes.ledger
+    rec = (
+        ledger.get_dispatch_by_approval_id(identifier)
+        if is_approval_id
+        else ledger.get_dispatch_record(identifier)
+    )
+    if rec is None:
+        # Console /api/hitl/resume passes thread_id directly; resolve latest pending card
+        pending = [p for p in ledger.list_pending_approvals() if p["thread_id"] == identifier]
+        if pending:
+            rec = pending[0]
+        else:
+            state_now = await engine.get_thread_state(identifier)
+            if not state_now["interrupted"]:
+                return False, {
+                    "error": "not_interrupted",
+                    "detail": f"Thread {identifier} is not awaiting HITL approval",
+                }
+            res = await engine.resume_hitl(thread_id=identifier, decision=decision)
+            return True, res
+
+    if decision.action == "edit" and decision.recompute_only:
+        if rec.get("decision_status") != "pending":
+            return False, {
+                "error": "already_decided",
+                "status": rec.get("decision_status"),
+                "approval_id": rec.get("approval_id"),
+            }
+        res = await engine.resume_hitl(thread_id=rec["thread_id"], decision=decision)
+        return True, res
+
+    claimed, current_rec = ledger.try_claim_hitl_decision(
+        rec["run_id"],
+        {"action": f"claiming:{decision.action}", "decided_by": decision.decided_by},
+    )
+    if not claimed:
+        status_now = (current_rec or rec).get("decision_status", "decided")
+        return False, {
+            "error": "already_decided",
+            "status": status_now,
+            "approval_id": (current_rec or rec).get("approval_id"),
+            "thread_id": (current_rec or rec).get("thread_id"),
+        }
+
+    try:
+        res = await engine.resume_hitl(thread_id=rec["thread_id"], decision=decision)
+        return True, res
+    except Exception as exc:  # noqa: BLE001
+        # Roll back claim to 'pending' ONLY if no writes occurred, or log failure safely
+        logger.exception("HITL resume failed for %s: %s", rec["run_id"], redact_secrets(str(exc)))
+        raise
+
+
+def _status_summary_ar(engine: MicroCraftWorkflowEngine, user_ref: str) -> str:
+    last = engine.nodes.gateway._sheets_backend.read_customer_last_order(user_ref)
+    if not last:
+        return "لا توجد طلبيات مسجلة لك حالياً. يمكنك إرسال طلب جديد نصاً أو برسالة صوتية."
+    pricing = last.get("pricing") or {}
+    return (
+        f"📦 آخر طلب لك: {last.get('order_id')}\n"
+        f"• الحالة: {last.get('status')}\n"
+        f"• الإجمالي: {float(pricing.get('total_jod', 0.0)):.2f} د.أ\n"
+        f"• الموعد: {last.get('scheduled_slot_start') or 'غير محدد'}"
+    )
+
+
+async def handle_inbound(
+    message: InboundMessage,
+    engine: MicroCraftWorkflowEngine,
+    *,
+    registry: Any = None,
+) -> dict[str, Any]:
+    """Unified inbound message entrypoint across Telegram, WhatsApp, Console, and CLI."""
+    settings = engine.settings
+    ledger = engine.nodes.ledger
+    privacy = PseudonymService(ledger, settings)
+    thread_id = message.thread_id or f"{message.channel}:{message.user_ref}"
+    run_id = f"run-{uuid.uuid4().hex[:12]}"
+
+    max_chars = settings.telegram_max_text_chars
+    clean_text = (message.text or "").strip()
+    if len(clean_text) > max_chars:
+        clean_text = clean_text[:max_chars]
+
+    # Handle commands consistently
+    if message.kind == "command" or clean_text.startswith("/"):
+        parts = clean_text.split(maxsplit=1)
+        cmd = parts[0].lower().split("@")[0] if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd == "/start":
+            reply = (
+                f"أهلاً بك في {settings.bakery_name_ar}! 🧁\n"
+                "يمكنك إرسال طلبك أو استفسارك برسالة نصية أو صوتية باللهجة الأردنية.\n"
+                "مثال: «بدي صينية كنافة لبكرا العصر توصيل عبدون» أو «قديش كيلو المعمول؟».\n\n"
+                "⚠️ تنبيه خصوصية: هذه النسخة مخصصة للتجربة ببيانات اصطناعية فقط — يُرجى عدم إرسال معلومات شخصية حقيقية."
+            )
+            return {
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "status": "completed",
+                "interrupted": False,
+                "execution_path": "COMMAND_START",
+                "customer_reply": reply,
+            }
+
+        if cmd == "/help":
+            reply = (
+                "الأوامر المتاحة:\n"
+                "• /start — الترحيب ونبذة البوت\n"
+                "• /status — متابعة حالة آخر طلب\n"
+                "• /reset — مسح المسودة الحالية\n"
+                "• /forget — حذف هويتك وبياناتك المخزنة\n"
+                "• /cancel — طلب إلغاء (يُحوّل لموافقة المالك)\n"
+                "أو أرسل طلبك مباشرة نصاً أو بصوت."
+            )
+            return {
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "status": "completed",
+                "interrupted": False,
+                "execution_path": "COMMAND_HELP",
+                "customer_reply": reply,
+            }
+
+        if cmd == "/status":
+            reply = _status_summary_ar(engine, message.user_ref)
+            return {
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "status": "completed",
+                "interrupted": False,
+                "execution_path": "COMMAND_STATUS",
+                "customer_reply": reply,
+            }
+
+        if cmd == "/reset":
+            await engine.clear_thread_draft(thread_id)
+            return {
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "status": "completed",
+                "interrupted": False,
+                "execution_path": "COMMAND_RESET",
+                "customer_reply": "تم مسح المسودة الحالية بنجاح. يمكنك بدء طلب جديد الآن.",
+            }
+
+        if cmd == "/forget":
+            wiped_tid = privacy.forget_user(message.channel, message.chat_id)
+            target_tid = wiped_tid or thread_id
+            await engine.purge_thread_checkpoints(target_tid)
+            engine.nodes.ledger.expire_thread_pending_cards(target_tid, reason="forgotten")
+            return {
+                "thread_id": target_tid,
+                "run_id": run_id,
+                "status": "completed",
+                "interrupted": False,
+                "execution_path": "COMMAND_FORGET",
+                "customer_reply": "تم حذف هويتك ومسوداتك وذاكرتك المخزنة بنجاح مع إبقاء سجل التدقيق مجهول الهوية.",
+            }
+
+        if cmd == "/become_owner":
+            if not settings.demo_mode:
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "COMMAND_DENIED",
+                    "customer_reply": "هذا الأمر غير متاح حالياً (DEMO_MODE غير مفعل).",
+                }
+            if privacy.elevate_demo_owner(message.channel, message.chat_id, arg):
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "COMMAND_DEMO_OWNER",
+                    "customer_reply": "تم تفعيل صلاحية المالك التجريبية لهذا الحساب بنجاح. ستصلك بطاقات الاعتماد هنا.",
+                }
+            return {
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "status": "completed",
+                "interrupted": False,
+                "execution_path": "COMMAND_DENIED",
+                "customer_reply": "رمز المالك التجريبي غير صحيح.",
+            }
+
+        if cmd == "/cancel":
+            cancel_text = arg or "أرغب بإلغاء الطلب الحالي واسترجاع العربون"
+            return await engine.process_message(
+                thread_id=thread_id,
+                customer_phone=message.user_ref,
+                customer_name=message.display_name,
+                text=cancel_text,
+                channel=message.channel,
+                message_kind="text",
+                run_id=run_id,
+                chat_id=message.chat_id,
+                is_owner=message.is_owner,
+            )
+
+        # Owner-only commands
+        if cmd in {
+            "/pending",
+            "/today",
+            "/procurement",
+            "/pause",
+            "/resume",
+            "/digest_now",
+            "/followups_now",
+        }:
+            is_owner = message.is_owner or privacy.is_verified_owner(
+                message.channel, message.chat_id
+            )
+            if not is_owner:
+                ledger.append(
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    event_type="unauthorized_owner_command",
+                    actor=f"{message.channel}:{message.user_ref}",
+                    payload={"command": cmd},
+                )
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "COMMAND_UNAUTHORIZED",
+                    "customer_reply": "عذراً، هذا الأمر مخصص لحساب المالك المعتمد فقط.",
+                }
+
+            if cmd == "/pending":
+                pending = ledger.list_pending_approvals()
+                if not pending:
+                    reply = "لا توجد بطاقات موافقة معلقة حالياً."
+                else:
+                    lines = [
+                        f"• {p['approval_id']} ({p['card'].get('card_type')}) — {p['dispatched_at'][:16]}"
+                        for p in pending[:10]
+                    ]
+                    reply = f"البطاقات المعلقة ({len(pending)}):\n" + "\n".join(lines)
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "OWNER_CMD_PENDING",
+                    "customer_reply": reply,
+                }
+
+            if cmd == "/today":
+                orders = await engine.nodes.gateway.list_orders(status="confirmed")
+                bookings = await engine.nodes.gateway.list_oven_bookings()
+                reply = (
+                    f"📊 ملخص اليوم:\n"
+                    f"• طلبيات مؤكدة: {len(orders)}\n"
+                    f"• حجوزات الفرن النشطة: {len(bookings)}"
+                )
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "OWNER_CMD_TODAY",
+                    "customer_reply": reply,
+                }
+
+            if cmd == "/pause":
+                ledger.set_runtime_kv("system_paused", "true")
+                ledger.append(
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    event_type="kill_switch_paused",
+                    actor="owner",
+                    payload={"paused": True},
+                )
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "OWNER_CMD_PAUSE",
+                    "customer_reply": "⏸️ تم إيقاف تنفيذ الكتابات والوظائف المجدولة مؤقتاً (/pause). الاستفسارات القرائية مستمرة.",
+                }
+
+            if cmd == "/resume":
+                ledger.set_runtime_kv("system_paused", "false")
+                ledger.append(
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    event_type="kill_switch_resumed",
+                    actor="owner",
+                    payload={"paused": False},
+                )
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "OWNER_CMD_RESUME",
+                    "customer_reply": "▶️ تم استئناف تنفيذ الكتابات والوظائف المجدولة (/resume).",
+                }
+
+            if cmd == "/procurement":
+                return await engine.process_message(
+                    thread_id=thread_id,
+                    customer_phone=message.user_ref,
+                    customer_name=message.display_name,
+                    text="جهّزلي طلبيات اليوم وقائمة المشتريات",
+                    channel=message.channel,
+                    message_kind="text",
+                    run_id=run_id,
+                    chat_id=message.chat_id,
+                    is_owner=True,
+                )
+
+            if cmd in {"/digest_now", "/followups_now"}:
+                if registry and getattr(registry, "scheduler_trigger", None):
+                    res = await registry.scheduler_trigger(cmd)
+                    return res
+                orders = await engine.nodes.gateway.list_orders(status="confirmed")
+                pending_cards = ledger.list_pending_approvals()
+                return {
+                    "thread_id": thread_id,
+                    "run_id": run_id,
+                    "status": "completed",
+                    "interrupted": False,
+                    "execution_path": "OWNER_CMD_SCHEDULER_PREVIEW",
+                    "customer_reply": (
+                        f"ملخص فوري ({cmd}): {len(orders)} طلبيات مؤكدة، "
+                        f"{len(pending_cards)} بطاقة معلقة."
+                    ),
+                }
+
+    if message.kind == "text" and not clean_text:
+        return {
+            "thread_id": thread_id,
+            "run_id": run_id,
+            "status": "completed",
+            "interrupted": False,
+            "execution_path": "EMPTY_INPUT",
+            "customer_reply": "رسالتك فارغة. يمكنك كتابة طلبك أو إرسال رسالة صوتية وسأساعدك فوراً.",
+        }
+
+    return await engine.process_message(
+        thread_id=thread_id,
+        customer_phone=message.user_ref,
+        customer_name=message.display_name,
+        text=clean_text,
+        channel=message.channel,
+        message_kind="audio" if message.kind == "audio" else "text",
+        audio_filename=message.audio_filename,
+        audio_bytes_b64=message.audio_bytes_b64,
+        transcript_hint=message.transcript_hint,
+        stt_provider_override=message.stt_provider_override,
+        run_id=run_id,
+        chat_id=message.chat_id,
+        is_owner=message.is_owner,
+    )

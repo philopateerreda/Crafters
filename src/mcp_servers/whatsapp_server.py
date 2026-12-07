@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import sqlite3
@@ -40,7 +41,7 @@ class WhatsAppBackend:
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS whatsapp_outbox (
@@ -108,7 +109,7 @@ class WhatsAppBackend:
         status: str,
     ) -> str:
         now_iso = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO whatsapp_outbox (
@@ -318,7 +319,7 @@ class WhatsAppBackend:
 
     def list_outbox(self, thread_id: str | None = None) -> list[dict[str, Any]]:
         """Inspect outbound WhatsApp messages recorded in local outbox."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             if thread_id:
                 rows = conn.execute(
                     "SELECT * FROM whatsapp_outbox WHERE thread_id = ? ORDER BY dispatched_at ASC",

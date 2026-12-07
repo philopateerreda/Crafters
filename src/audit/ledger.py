@@ -1,11 +1,14 @@
-"""Append-only SQLite SHA-256 hash-chained audit ledger & idempotency store."""
+"""Append-only SQLite SHA-256 hash-chained audit ledger, HITL CAS, and privacy store."""
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sqlite3
-from datetime import UTC, datetime
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +18,7 @@ GENESIS_HASH = "0" * 64
 
 
 class AuditLedger:
-    """Append-only hash-chained ledger plus idempotent HITL dispatch guard."""
+    """Append-only hash-chained ledger plus idempotent HITL CAS & privacy tables."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -31,7 +34,7 @@ class AuditLedger:
         return conn
 
     def _init_schema(self) -> None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS decision_audit_log (
@@ -57,16 +60,91 @@ class AuditLedger:
                     dispatched_at TEXT NOT NULL,
                     dispatch_count INTEGER NOT NULL DEFAULT 1,
                     decision_status TEXT NOT NULL DEFAULT 'pending',
-                    decision_json TEXT
+                    decision_json TEXT,
+                    card_version INTEGER NOT NULL DEFAULT 1,
+                    supersedes_approval_id TEXT,
+                    channel TEXT NOT NULL DEFAULT 'whatsapp',
+                    owner_target TEXT,
+                    delivery_message_id TEXT,
+                    reminder_sent_at TEXT,
+                    expires_at TEXT
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_hitl_approval_id
+                    ON hitl_dispatch_guard(approval_id);
 
                 CREATE TABLE IF NOT EXISTS whatsapp_inbound_dedup (
                     wa_message_id TEXT PRIMARY KEY,
                     sender_phone TEXT NOT NULL,
                     received_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS telegram_update_dedup (
+                    update_id INTEGER PRIMARY KEY,
+                    chat_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'processing',
+                    received_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS user_identity_vault (
+                    lookup_key TEXT PRIMARY KEY,
+                    channel TEXT NOT NULL,
+                    raw_chat_id TEXT NOT NULL,
+                    per_user_salt TEXT NOT NULL,
+                    pseudonymous_ref TEXT NOT NULL,
+                    group_notified INTEGER NOT NULL DEFAULT 0,
+                    demo_owner_elevated INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_vault_pseudo
+                    ON user_identity_vault(channel, pseudonymous_ref);
+
+                CREATE TABLE IF NOT EXISTS rate_limit_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    channel TEXT NOT NULL,
+                    chat_hash TEXT NOT NULL,
+                    created_at_epoch REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_rate_limit_chat
+                    ON rate_limit_events(channel, chat_hash, created_at_epoch);
+
+                CREATE TABLE IF NOT EXISTS poller_leases (
+                    poller_name TEXT PRIMARY KEY,
+                    instance_id TEXT NOT NULL,
+                    pid INTEGER NOT NULL,
+                    heartbeat_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS runtime_kv (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
+            # Safe forward migration for pre-Phase2 databases lacking new hitl_dispatch_guard columns
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(hitl_dispatch_guard)").fetchall()
+            }
+            migrations = [
+                ("card_version", "INTEGER NOT NULL DEFAULT 1"),
+                ("supersedes_approval_id", "TEXT"),
+                ("channel", "TEXT NOT NULL DEFAULT 'whatsapp'"),
+                ("owner_target", "TEXT"),
+                ("delivery_message_id", "TEXT"),
+                ("reminder_sent_at", "TEXT"),
+                ("expires_at", "TEXT"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    conn.execute(
+                        f"ALTER TABLE hitl_dispatch_guard ADD COLUMN {col_name} {col_def}"
+                    )
+            conn.commit()
 
     @staticmethod
     def compute_hash(
@@ -96,7 +174,7 @@ class AuditLedger:
         timestamp = datetime.now(UTC).isoformat()
         payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             row = conn.execute(
                 "SELECT entry_hash FROM decision_audit_log ORDER BY seq_id DESC LIMIT 1"
@@ -146,7 +224,7 @@ class AuditLedger:
 
     def verify_chain(self) -> tuple[bool, int, str | None]:
         """Verify entire SHA-256 hash chain from genesis to tip."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM decision_audit_log ORDER BY seq_id ASC"
             ).fetchall()
@@ -179,7 +257,7 @@ class AuditLedger:
 
     def get_thread_records(self, thread_id: str) -> list[AuditRecord]:
         """Return ordered audit records for a given thread_id."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM decision_audit_log WHERE thread_id = ? ORDER BY seq_id ASC",
                 (thread_id,),
@@ -205,15 +283,22 @@ class AuditLedger:
         approval_id: str,
         thread_id: str,
         card_payload: dict[str, Any],
+        *,
+        channel: str = "whatsapp",
+        card_version: int = 1,
+        supersedes_approval_id: str | None = None,
+        expiry_hours: int = 24,
     ) -> bool:
         """Idempotently register HITL card dispatch by run_id.
 
-        Returns True if this is the first dispatch (caller should send WhatsApp card),
+        Returns True if this is the first dispatch (caller should send Owner card),
         or False if this run_id was already dispatched (replay-safe no-op).
         """
-        now_iso = datetime.now(UTC).isoformat()
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        expires_iso = (now_dt + timedelta(hours=expiry_hours)).isoformat()
         card_json = json.dumps(card_payload, ensure_ascii=False, sort_keys=True, default=str)
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             existing = conn.execute(
                 "SELECT run_id FROM hitl_dispatch_guard WHERE run_id = ?",
@@ -225,52 +310,153 @@ class AuditLedger:
             conn.execute(
                 """
                 INSERT INTO hitl_dispatch_guard (
-                    run_id, approval_id, thread_id, card_json, dispatched_at, dispatch_count
-                ) VALUES (?, ?, ?, ?, ?, 1)
+                    run_id, approval_id, thread_id, card_json, dispatched_at,
+                    dispatch_count, card_version, supersedes_approval_id,
+                    channel, expires_at
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                 """,
-                (run_id, approval_id, thread_id, card_json, now_iso),
+                (
+                    run_id,
+                    approval_id,
+                    thread_id,
+                    card_json,
+                    now_iso,
+                    card_version,
+                    supersedes_approval_id,
+                    channel,
+                    expires_iso,
+                ),
             )
             conn.commit()
         return True
 
-    def mark_hitl_decision(self, run_id: str, decision_payload: dict[str, Any]) -> None:
-        """Record the owner's decision for a dispatched HITL card."""
-        decision_json = json.dumps(decision_payload, ensure_ascii=False, sort_keys=True, default=str)
-        status = str(decision_payload.get("action", "decided"))
-        with self._connect() as conn:
+    def record_card_delivery(
+        self, run_id: str, owner_target: str, delivery_message_id: str
+    ) -> None:
+        """Persist owner target & sent message_id proof on the dispatch guard row."""
+        with contextlib.closing(self._connect()) as conn:
             conn.execute(
                 """
                 UPDATE hitl_dispatch_guard
-                SET decision_status = ?, decision_json = ?
+                SET owner_target = ?, delivery_message_id = ?
                 WHERE run_id = ?
                 """,
-                (status, decision_json, run_id),
+                (owner_target, delivery_message_id, run_id),
             )
             conn.commit()
 
+    def try_claim_hitl_decision(
+        self, identifier: str, decision_payload: dict[str, Any]
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically transition a pending HITL card to decided via SQLite CAS.
+
+        `identifier` may be either `approval_id` or `run_id`.
+        Returns (claimed: bool, record_dict: dict | None).
+        """
+        decision_json = json.dumps(decision_payload, ensure_ascii=False, sort_keys=True, default=str)
+        status = str(decision_payload.get("action", "decided"))
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT * FROM hitl_dispatch_guard WHERE approval_id = ? OR run_id = ? LIMIT 1",
+                (identifier, identifier),
+            ).fetchone()
+            if row is None:
+                conn.commit()
+                return False, None
+            cursor = conn.execute(
+                """
+                UPDATE hitl_dispatch_guard
+                SET decision_status = ?, decision_json = ?
+                WHERE run_id = ? AND decision_status = 'pending'
+                """,
+                (status, decision_json, row["run_id"]),
+            )
+            conn.commit()
+            rec = self._row_to_dispatch_dict(row)
+            if cursor.rowcount == 1:
+                rec["decision_status"] = status
+                rec["decision"] = json.loads(decision_json)
+                return True, rec
+            return False, rec
+
+    def mark_hitl_decision(self, run_id: str, decision_payload: dict[str, Any]) -> bool:
+        """Record the owner's decision for a pending HITL card (CAS-guarded)."""
+        claimed, _ = self.try_claim_hitl_decision(run_id, decision_payload)
+        return claimed
+
+    def supersede_hitl_card(self, approval_id: str) -> bool:
+        """Mark an older card version superseded during an owner PlanPatch edit loop."""
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.execute(
+                """
+                UPDATE hitl_dispatch_guard
+                SET decision_status = 'superseded'
+                WHERE approval_id = ? AND decision_status = 'pending'
+                """,
+                (approval_id,),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
+    def expire_thread_pending_cards(self, thread_id: str, reason: str = "forgotten") -> int:
+        """Close pending HITL cards for a thread (used on /forget or /reset)."""
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.execute(
+                """
+                UPDATE hitl_dispatch_guard
+                SET decision_status = ?
+                WHERE thread_id = ? AND decision_status = 'pending'
+                """,
+                (reason, thread_id),
+            )
+            conn.commit()
+            return int(cursor.rowcount)
+
+    @staticmethod
+    def _row_to_dispatch_dict(row: sqlite3.Row) -> dict[str, Any]:
+        r = dict(row)
+        return {
+            "run_id": r["run_id"],
+            "approval_id": r["approval_id"],
+            "thread_id": r["thread_id"],
+            "card": json.loads(r["card_json"]),
+            "dispatched_at": r["dispatched_at"],
+            "dispatch_count": int(r["dispatch_count"]),
+            "decision_status": r["decision_status"],
+            "decision": json.loads(r["decision_json"]) if r["decision_json"] else None,
+            "card_version": int(r.get("card_version") or 1),
+            "supersedes_approval_id": r.get("supersedes_approval_id"),
+            "channel": r.get("channel") or "whatsapp",
+            "owner_target": r.get("owner_target"),
+            "delivery_message_id": r.get("delivery_message_id"),
+            "reminder_sent_at": r.get("reminder_sent_at"),
+            "expires_at": r.get("expires_at"),
+        }
+
     def get_dispatch_record(self, run_id: str) -> dict[str, Any] | None:
         """Retrieve HITL dispatch metadata by run_id."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM hitl_dispatch_guard WHERE run_id = ?",
                 (run_id,),
             ).fetchone()
-        if row is None:
-            return None
-        return {
-            "run_id": row["run_id"],
-            "approval_id": row["approval_id"],
-            "thread_id": row["thread_id"],
-            "card": json.loads(row["card_json"]),
-            "dispatched_at": row["dispatched_at"],
-            "dispatch_count": int(row["dispatch_count"]),
-            "decision_status": row["decision_status"],
-            "decision": json.loads(row["decision_json"]) if row["decision_json"] else None,
-        }
+        return self._row_to_dispatch_dict(row) if row is not None else None
+
+    def get_dispatch_by_approval_id(self, approval_id: str) -> dict[str, Any] | None:
+        """Retrieve HITL dispatch metadata by approval_id."""
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM hitl_dispatch_guard WHERE approval_id = ? ORDER BY dispatched_at DESC LIMIT 1",
+                (approval_id,),
+            ).fetchone()
+        return self._row_to_dispatch_dict(row) if row is not None else None
 
     def list_pending_approvals(self) -> list[dict[str, Any]]:
         """List all pending HITL approval cards ordered newest first."""
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM hitl_dispatch_guard
@@ -278,25 +464,60 @@ class AuditLedger:
                 ORDER BY dispatched_at DESC
                 """
             ).fetchall()
-        return [
-            {
-                "run_id": r["run_id"],
-                "approval_id": r["approval_id"],
-                "thread_id": r["thread_id"],
-                "card": json.loads(r["card_json"]),
-                "dispatched_at": r["dispatched_at"],
-                "dispatch_count": int(r["dispatch_count"]),
-                "decision_status": r["decision_status"],
-            }
-            for r in rows
-        ]
+        return [self._row_to_dispatch_dict(r) for r in rows]
+
+    def list_due_approval_reminders(
+        self, reminder_minutes: int, now: datetime | None = None
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Return (due_for_reminder, due_for_expiry) pending cards without auto-approving."""
+        now_dt = now or datetime.now(UTC)
+        due_remind: list[dict[str, Any]] = []
+        due_expire: list[dict[str, Any]] = []
+        for rec in self.list_pending_approvals():
+            dispatched = datetime.fromisoformat(rec["dispatched_at"])
+            expires_at = (
+                datetime.fromisoformat(rec["expires_at"])
+                if rec.get("expires_at")
+                else dispatched + timedelta(hours=24)
+            )
+            if now_dt >= expires_at:
+                due_expire.append(rec)
+            elif (
+                not rec.get("reminder_sent_at")
+                and (now_dt - dispatched) >= timedelta(minutes=reminder_minutes)
+            ):
+                due_remind.append(rec)
+        return due_remind, due_expire
+
+    def mark_reminder_sent(self, approval_id: str) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE hitl_dispatch_guard SET reminder_sent_at = ? WHERE approval_id = ?",
+                (now_iso, approval_id),
+            )
+            conn.commit()
+
+    def mark_approval_expired(self, approval_id: str) -> bool:
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.execute(
+                """
+                UPDATE hitl_dispatch_guard
+                SET decision_status = 'expired'
+                WHERE approval_id = ? AND decision_status = 'pending'
+                """,
+                (approval_id,),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
 
     def claim_whatsapp_message(self, wa_message_id: str, sender_phone: str) -> bool:
         """Idempotently claim an inbound Meta WhatsApp message ID (wamid) to ignore retries."""
         if not wa_message_id:
             return True
         now_iso = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             existing = conn.execute(
                 "SELECT wa_message_id FROM whatsapp_inbound_dedup WHERE wa_message_id = ?",
@@ -314,3 +535,136 @@ class AuditLedger:
             )
             conn.commit()
         return True
+
+    def claim_telegram_update(self, update_id: int, chat_hash: str) -> bool:
+        """Idempotently claim a Telegram update_id (handles polling/webhook retries)."""
+        now_iso = datetime.now(UTC).isoformat()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                "SELECT update_id FROM telegram_update_dedup WHERE update_id = ?",
+                (update_id,),
+            ).fetchone()
+            if existing is not None:
+                conn.commit()
+                return False
+            conn.execute(
+                """
+                INSERT INTO telegram_update_dedup (update_id, chat_hash, status, received_at)
+                VALUES (?, ?, 'processing', ?)
+                """,
+                (update_id, chat_hash, now_iso),
+            )
+            conn.commit()
+        return True
+
+    def complete_telegram_update(self, update_id: int, status: str = "done") -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                "UPDATE telegram_update_dedup SET status = ?, completed_at = ? WHERE update_id = ?",
+                (status, now_iso, update_id),
+            )
+            conn.commit()
+
+    def check_and_record_rate_limit(
+        self, channel: str, chat_hash: str, limit_per_min: int
+    ) -> bool:
+        """Sliding 60-second per-chat rate limiter. Returns True if allowed, False if exceeded."""
+        now_ts = time.time()
+        cutoff = now_ts - 60.0
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "DELETE FROM rate_limit_events WHERE created_at_epoch < ?",
+                (cutoff,),
+            )
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM rate_limit_events
+                WHERE channel = ? AND chat_hash = ? AND created_at_epoch >= ?
+                """,
+                (channel, chat_hash, cutoff),
+            ).fetchone()
+            cnt = int(row["cnt"]) if row else 0
+            if cnt >= limit_per_min:
+                conn.commit()
+                return False
+            conn.execute(
+                """
+                INSERT INTO rate_limit_events (channel, chat_hash, created_at_epoch)
+                VALUES (?, ?, ?)
+                """,
+                (channel, chat_hash, now_ts),
+            )
+            conn.commit()
+        return True
+
+    def acquire_poller_lease(
+        self,
+        poller_name: str,
+        instance_id: str,
+        pid: int,
+        ttl_sec: float = 45.0,
+    ) -> bool:
+        """Acquire or renew an exclusive poller lease to guard against duplicate pollers."""
+        now_ts = time.time()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT instance_id, heartbeat_at FROM poller_leases WHERE poller_name = ?",
+                (poller_name,),
+            ).fetchone()
+            if row is None or (now_ts - float(row["heartbeat_at"])) > ttl_sec or row["instance_id"] == instance_id:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO poller_leases (poller_name, instance_id, pid, heartbeat_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (poller_name, instance_id, pid, now_ts),
+                )
+                conn.commit()
+                return True
+            conn.commit()
+            return False
+
+    def release_poller_lease(self, poller_name: str, instance_id: str) -> None:
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                "DELETE FROM poller_leases WHERE poller_name = ? AND instance_id = ?",
+                (poller_name, instance_id),
+            )
+            conn.commit()
+
+    def get_runtime_kv(self, key: str) -> str | None:
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute("SELECT value FROM runtime_kv WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_runtime_kv(self, key: str, value: str) -> None:
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_kv (key, value) VALUES (?, ?)",
+                (key, value),
+            )
+            conn.commit()
+
+    def delete_runtime_kv(self, key: str) -> None:
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("DELETE FROM runtime_kv WHERE key = ?", (key,))
+            conn.commit()
+
+    def get_or_create_runtime_kv(self, key: str, default_factory: Callable[[], str]) -> str:
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT value FROM runtime_kv WHERE key = ?", (key,)).fetchone()
+            if row is not None:
+                conn.commit()
+                return str(row["value"])
+            val = default_factory()
+            conn.execute(
+                "INSERT INTO runtime_kv (key, value) VALUES (?, ?)",
+                (key, val),
+            )
+            conn.commit()
+            return val
