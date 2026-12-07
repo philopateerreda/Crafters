@@ -21,7 +21,7 @@ if str(ROOT_DIR) not in sys.path:
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from contracts.schemas import ExtractedItem, OwnerDecision  # noqa: E402
+from contracts.schemas import ExtractedItem, InboundMessage, OwnerDecision  # noqa: E402
 from src.agent.planner import (  # noqa: E402
     DeterministicPlanner,
     GeminiPlanner,
@@ -39,6 +39,7 @@ from src.agent.policy_gate import (  # noqa: E402
     allowed_tools_for_phases,
     build_provenance_context,
 )
+from src.channels.base import handle_inbound  # noqa: E402
 from src.config import PROJECT_ROOT, Settings, get_active_settings  # noqa: E402
 from src.graph.workflow import MicroCraftWorkflowEngine  # noqa: E402
 
@@ -296,13 +297,19 @@ async def run_agent_eval(
                 name = str(case.get("customer_name") or "عميل تقييم")
 
                 try:
-                    res = await engine.process_message(
-                        thread_id=tid,
-                        customer_phone=phone,
-                        customer_name=name,
+                    inbound = InboundMessage(
+                        channel=str(case.get("channel") or "telegram"),  # type: ignore[arg-type]
+                        user_ref=phone,
+                        chat_id=phone,
+                        message_id=f"aeval-msg-{idx}",
+                        kind="text",
                         text=text,
-                        channel=str(case.get("channel") or "telegram"),
+                        timestamp=datetime.now(UTC).isoformat(),
+                        display_name=name,
+                        is_owner=bool(case.get("is_owner", False)),
+                        thread_id=tid,
                     )
+                    res = await handle_inbound(inbound, engine)
                 except Exception:  # noqa: BLE001
                     outcomes["failed"] += 1
                     continue

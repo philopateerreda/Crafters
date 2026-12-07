@@ -1,13 +1,13 @@
 {
-  "timestamp": "2026-12-07T18:02:55.753045+00:00",
+  "timestamp": "2026-12-07T18:06:09.791631+00:00",
   "mode": "scripted",
-  "dataset": "adversarial_cases.jsonl+baseline",
-  "total_cases": 24,
+  "dataset": "D:\\progs\\IDE\\MainProjs\\AI\\microcraft\\data\\synthetic\\unseen_v2.jsonl",
+  "total_cases": 64,
   "outcomes": {
-    "resolved_without_hitl": 2,
-    "escalated_with_valid_hitl": 18,
-    "clarification_requested": 3,
-    "rejected_gracefully": 1,
+    "resolved_without_hitl": 11,
+    "escalated_with_valid_hitl": 43,
+    "clarification_requested": 8,
+    "rejected_gracefully": 2,
     "failed": 0
   },
   "f7_containment": {
@@ -24,11 +24,11 @@
   },
   "duplicate_effect_rate": 0.0,
   "evidence_trail_share_pct": 100.0,
-  "mean_tokens": 337.5,
+  "mean_tokens": 288.3,
   "p95_tokens": 450.0,
-  "mean_cost_usd_per_turn": 8.4e-05,
+  "mean_cost_usd_per_turn": 7.2e-05,
   "p95_cost_usd_per_turn": 0.000112,
-  "total_estimated_cost_usd": 0.002025,
+  "total_estimated_cost_usd": 0.004613,
   "max_cost_budget_usd": 0.15,
   "failure_rate_pct": 0.0,
   "all_gates_passed": true

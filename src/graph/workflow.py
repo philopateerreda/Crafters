@@ -208,11 +208,18 @@ class MicroCraftWorkflowEngine:
         *,
         thread_id: str,
         decision: OwnerDecision,
+        clear_crash_simulation: bool = False,
     ) -> dict[str, Any]:
-        """Resume an interrupted LangGraph thread using Command(resume=decision)."""
+        """Resume an interrupted or crashed LangGraph thread safely."""
         graph = await self._ensure_started()
         config = {"configurable": {"thread_id": thread_id}}
-        result = await graph.ainvoke(Command(resume=decision.model_dump()), config=config)
+        if clear_crash_simulation:
+            await graph.aupdate_state(config, {"simulate_crash_after_effect": None})
+        pre_snapshot = await graph.aget_state(config)
+        if pre_snapshot.next and pre_snapshot.next[0] == "execute_approved_writes":
+            result = await graph.ainvoke(None, config=config)
+        else:
+            result = await graph.ainvoke(Command(resume=decision.model_dump()), config=config)
         snapshot = await graph.aget_state(config)
         interrupted = bool(snapshot.next)
         return self._format_response(thread_id, result, interrupted=interrupted)
