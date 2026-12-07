@@ -59,6 +59,12 @@ class AuditLedger:
                     decision_status TEXT NOT NULL DEFAULT 'pending',
                     decision_json TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS whatsapp_inbound_dedup (
+                    wa_message_id TEXT PRIMARY KEY,
+                    sender_phone TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -284,3 +290,27 @@ class AuditLedger:
             }
             for r in rows
         ]
+
+    def claim_whatsapp_message(self, wa_message_id: str, sender_phone: str) -> bool:
+        """Idempotently claim an inbound Meta WhatsApp message ID (wamid) to ignore retries."""
+        if not wa_message_id:
+            return True
+        now_iso = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing = conn.execute(
+                "SELECT wa_message_id FROM whatsapp_inbound_dedup WHERE wa_message_id = ?",
+                (wa_message_id,),
+            ).fetchone()
+            if existing is not None:
+                conn.commit()
+                return False
+            conn.execute(
+                """
+                INSERT INTO whatsapp_inbound_dedup (wa_message_id, sender_phone, received_at)
+                VALUES (?, ?, ?)
+                """,
+                (wa_message_id, sender_phone, now_iso),
+            )
+            conn.commit()
+        return True

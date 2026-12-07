@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Red
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from contracts.mcp_contracts import SendWhatsAppTextRequest
 from contracts.schemas import OwnerDecision
 from src.config import PROJECT_ROOT, Settings, get_active_settings, set_active_settings
 from src.graph.workflow import MicroCraftWorkflowEngine
@@ -100,6 +101,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             "local_fallback": settings.local_fallback,
             "strict_live_ai": settings.strict_live_ai,
             "system1_backend": settings.system1_backend,
+            "whatsapp_configured": bool(
+                settings.whatsapp_phone_number_id and settings.whatsapp_access_token
+            ),
             "audit_chain_valid": chain_ok,
             "audit_records": chain_count,
             "audit_error": chain_err,
@@ -281,19 +285,42 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                     for c in value.get("contacts", [])
                 }
                 for msg in value.get("messages", []):
+                    msg_id = str(msg.get("id", "")).strip()
                     sender = str(msg.get("from", "0790000010"))
-                    local_phone = "0" + sender[3:] if sender.startswith("962") and len(sender) == 12 else sender
+                    local_phone = (
+                        "0" + sender[3:]
+                        if sender.startswith("962") and len(sender) == 12
+                        else sender
+                    )
                     sender_name = contacts.get(sender, "عميل واتساب")
                     msg_type = msg.get("type", "text")
 
-                    # Handle Owner interactive button click (approve:run_id / reject:run_id)
+                    if msg_id and not eng.nodes.ledger.claim_whatsapp_message(msg_id, local_phone):
+                        logger.info("Skipping duplicate WhatsApp message %s from %s", msg_id, local_phone)
+                        continue
+
+                    # Handle Owner interactive button/list click (approve:run_id / edit:run_id / reject:run_id)
                     if msg_type == "interactive":
-                        btn_reply = msg.get("interactive", {}).get("button_reply", {})
+                        interactive = msg.get("interactive", {})
+                        btn_reply = (
+                            interactive.get("button_reply")
+                            or interactive.get("list_reply")
+                            or {}
+                        )
                         btn_id = str(btn_reply.get("id", ""))
                         if ":" in btn_id:
                             action_str, run_id = btn_id.split(":", 1)
                             rec = eng.nodes.ledger.get_dispatch_record(run_id)
                             if rec and action_str in {"approve", "reject"}:
+                                if rec.get("decision_status") != "pending":
+                                    await eng.nodes.gateway.send_text_message(
+                                        SendWhatsAppTextRequest(
+                                            to_phone=local_phone,
+                                            body=f"تمت معالجة البطاقة ({rec['approval_id']}) مسبقاً: {rec['decision_status']}.",
+                                            thread_id=rec["thread_id"],
+                                        )
+                                    )
+                                    continue
                                 res = await eng.resume_hitl(
                                     thread_id=rec["thread_id"],
                                     decision=OwnerDecision(
@@ -302,6 +329,18 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                     ),
                                 )
                                 processed.append(res)
+                                continue
+                            if rec and action_str == "edit":
+                                await eng.nodes.gateway.send_text_message(
+                                    SendWhatsAppTextRequest(
+                                        to_phone=local_phone,
+                                        body=(
+                                            f"لتعديل البطاقة {rec['approval_id']} (Run: {run_id}) "
+                                            "افتح لوحة التحكم /console لتطبيق التعديل أو الاعتماد."
+                                        ),
+                                        thread_id=rec["thread_id"],
+                                    )
+                                )
                                 continue
 
                     thread_id = f"wa-{local_phone}"
@@ -328,6 +367,15 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                                 settings.whatsapp_access_token,
                             )
                         if not b64_audio:
+                            if media_id:
+                                await eng.nodes.gateway.send_text_message(
+                                    SendWhatsAppTextRequest(
+                                        to_phone=local_phone,
+                                        body="عذراً، تعذّر تحميل الرسالة الصوتية حالياً. ممكن تعيد إرسالها أو تكتب طلبك نصاً؟",
+                                        thread_id=thread_id,
+                                    )
+                                )
+                                continue
                             sample_wav = PROJECT_ROOT / "samples" / "canonical_voice_order.wav"
                             b64_audio = base64.b64encode(sample_wav.read_bytes()).decode("ascii")
                         res = await eng.process_message(
@@ -336,15 +384,42 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
                             customer_name=sender_name,
                             channel="whatsapp",
                             message_kind="audio",
-                            audio_filename=str(audio_meta.get("filename", "whatsapp_voice.wav")),
+                            audio_filename=_wa_audio_filename(audio_meta),
                             audio_bytes_b64=b64_audio,
                             transcript_hint=hint or None,
                         )
                         processed.append(res)
+                    else:
+                        await eng.nodes.gateway.send_text_message(
+                            SendWhatsAppTextRequest(
+                                to_phone=local_phone,
+                                body="أهلاً بك! نرجو إرسال رسالة نصية أو رسالة صوتية لطلبك أو استفسارك.",
+                                thread_id=thread_id,
+                            )
+                        )
 
         return {"status": "ok", "processed_count": len(processed), "results": processed}
 
     return application
+
+
+def _wa_audio_filename(audio_meta: dict[str, Any]) -> str:
+    """Resolve an accurate audio filename extension from WhatsApp media metadata."""
+    explicit = str(audio_meta.get("filename") or "").strip()
+    if explicit:
+        return explicit
+    mime = str(audio_meta.get("mime_type") or "").lower()
+    if "ogg" in mime or "opus" in mime:
+        return "whatsapp_voice.ogg"
+    if "mpeg" in mime or "mp3" in mime:
+        return "whatsapp_voice.mp3"
+    if "mp4" in mime or "aac" in mime or "m4a" in mime:
+        return "whatsapp_voice.m4a"
+    if "webm" in mime:
+        return "whatsapp_voice.webm"
+    if "amr" in mime:
+        return "whatsapp_voice.amr"
+    return "whatsapp_voice.wav"
 
 
 async def _download_whatsapp_media_b64(

@@ -86,6 +86,13 @@ class WhatsAppBackend:
             if messages:
                 return str(messages[0].get("id", ""))
             return f"wamid.{uuid.uuid4().hex[:16]}"
+        except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "WhatsApp Graph API HTTP %s: %s",
+                exc.response.status_code,
+                exc.response.text[:400],
+            )
+            return None
         except Exception as exc:  # noqa: BLE001
             logger.warning("WhatsApp Graph API send failed (%s); logging to outbox.", exc)
             return None
@@ -298,6 +305,13 @@ class WhatsAppBackend:
                     },
                 }
             )
+        except httpx.HTTPStatusError as exc:
+            logger.warning(
+                "WhatsApp media upload HTTP %s: %s",
+                exc.response.status_code,
+                exc.response.text[:400],
+            )
+            return None
         except Exception as exc:  # noqa: BLE001
             logger.warning("WhatsApp media upload failed (%s); using local outbox.", exc)
             return None

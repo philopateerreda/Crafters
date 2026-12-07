@@ -10,7 +10,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-SUPPORTED_AUDIO_EXTENSIONS = {".ogg", ".opus", ".wav", ".mp3", ".m4a", ".webm"}
+SUPPORTED_AUDIO_EXTENSIONS = {".ogg", ".opus", ".wav", ".mp3", ".m4a", ".webm", ".amr"}
 
 
 class AudioValidationResult(BaseModel):
@@ -115,6 +115,8 @@ def detect_audio_mime_type(audio_bytes: bytes, filename: str = "voice.wav") -> s
         return "audio/wav"
     if audio_bytes[:4] == b"OggS":
         return "audio/ogg"
+    if audio_bytes[:5] == b"#!AMR":
+        return "audio/amr"
     if audio_bytes[:3] == b"ID3" or (
         len(audio_bytes) >= 2 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0
     ):
@@ -127,6 +129,7 @@ def detect_audio_mime_type(audio_bytes: bytes, filename: str = "voice.wav") -> s
         ".mp3": "audio/mp3",
         ".m4a": "audio/mp4",
         ".webm": "audio/webm",
+        ".amr": "audio/amr",
     }
     return mime_map.get(ext, "audio/wav")
 

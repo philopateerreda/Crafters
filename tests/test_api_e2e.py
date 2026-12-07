@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from src.api.main import create_app
+from src.api.main import _wa_audio_filename, create_app
 from src.config import Settings
 
 
@@ -201,3 +201,207 @@ def test_whatsapp_webhook_verification_and_interactive_resume(tmp_path: Path) ->
         done_res = wa_approve.json()["results"][0]
         assert done_res["interrupted"] is False
         assert done_res["order_record"]["status"] == "confirmed"
+
+        # Duplicate click on already-decided approve button is safely reported, not crashed
+        wa_dup_approve = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "from": "962790000999",
+                                            "type": "interactive",
+                                            "interactive": {
+                                                "button_reply": {"id": f"approve:{run_id}", "title": "اعتماد"}
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+        assert wa_dup_approve.status_code == 200
+        assert wa_dup_approve.json()["processed_count"] == 0
+
+
+def test_whatsapp_webhook_dedup_ogg_audio_and_clarification_dispatch(tmp_path: Path) -> None:
+    assert _wa_audio_filename({"mime_type": "audio/ogg; codecs=opus"}) == "whatsapp_voice.ogg"
+    assert _wa_audio_filename({"mime_type": "audio/mpeg"}) == "whatsapp_voice.mp3"
+
+    app = create_app(_isolated_settings(tmp_path))
+    with TestClient(app) as client:
+        assert client.get("/health").json()["whatsapp_configured"] is False
+
+        # 1. Duplicate Meta webhook delivery with same wamid is only processed once
+        payload_with_id = {
+            "entry": [
+                {
+                    "changes": [
+                        {
+                            "value": {
+                                "contacts": [{"wa_id": "962790000041", "profile": {"name": "سارة"}}],
+                                "messages": [
+                                    {
+                                        "id": "wamid.HBgNOTYyNzkwMDAwMDQx",
+                                        "from": "962790000041",
+                                        "type": "text",
+                                        "text": {"body": "قديش كيلو المعمول؟"},
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            ]
+        }
+        first = client.post("/webhook/whatsapp", json=payload_with_id)
+        second = client.post("/webhook/whatsapp", json=payload_with_id)
+        assert first.status_code == 200 and first.json()["processed_count"] == 1
+        assert second.status_code == 200 and second.json()["processed_count"] == 0
+
+        # 2. Deterministic missing zone clarification must dispatch a WhatsApp reply
+        clarify_req = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "id": "wamid.CLARIFY001",
+                                            "from": "962790000042",
+                                            "type": "text",
+                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل"},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+        assert clarify_req.status_code == 200
+        res = clarify_req.json()["results"][0]
+        assert res["clarification_needed"] is True
+        outbox = client.get("/api/outbox", params={"thread_id": "wa-0790000042"}).json()
+        assert len(outbox) >= 1
+
+        # 3. Interactive edit button notifies owner cleanly
+        wa_ord = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "id": "wamid.EDITORD001",
+                                            "from": "962790000043",
+                                            "type": "text",
+                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل على طبربور"},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        ).json()["results"][0]
+        edit_click = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "id": "wamid.EDITBTN001",
+                                            "from": "962790000999",
+                                            "type": "interactive",
+                                            "interactive": {
+                                                "button_reply": {"id": f"edit:{wa_ord['run_id']}", "title": "تعديل"}
+                                            },
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+        assert edit_click.status_code == 200
+        edit_outbox = client.get("/api/outbox", params={"thread_id": "wa-0790000043"}).json()
+        assert any("لوحة التحكم" in m["payload"]["text"]["body"] for m in edit_outbox if m["message_type"] == "text")
+
+        # 4. Audio with undownloadable media_id sends safe retry prompt (does NOT hallucinate sample order)
+        bad_media = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "id": "wamid.BADMEDIA001",
+                                            "from": "962790000044",
+                                            "type": "audio",
+                                            "audio": {"id": "media-unreachable-123", "mime_type": "audio/ogg; codecs=opus"},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+        assert bad_media.status_code == 200 and bad_media.json()["processed_count"] == 0
+        retry_outbox = client.get("/api/outbox", params={"thread_id": "wa-0790000044"}).json()
+        assert len(retry_outbox) == 1
+        assert "تعذّر تحميل الرسالة الصوتية" in retry_outbox[0]["payload"]["text"]["body"]
+
+        # 5. Unsupported message type gets a polite text-or-voice guidance message
+        unsupported = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "messages": [
+                                        {
+                                            "id": "wamid.IMG001",
+                                            "from": "962790000045",
+                                            "type": "image",
+                                            "image": {"id": "img-1"},
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+        assert unsupported.status_code == 200 and unsupported.json()["processed_count"] == 0
+        img_outbox = client.get("/api/outbox", params={"thread_id": "wa-0790000045"}).json()
+        assert len(img_outbox) == 1

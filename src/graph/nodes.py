@@ -83,6 +83,22 @@ class MicroCraftNodes:
     def _amman_now_str(self) -> str:
         return self.scheduler.current_time().strftime("%Y-%m-%d %H:%M (%Z)")
 
+    async def _maybe_send_whatsapp_reply(
+        self, state: MicroCraftState, body: str
+    ) -> list[dict[str, Any]]:
+        """Dispatch customer text via WhatsApp MCP when the active channel is whatsapp."""
+        dispatches = list(state.get("whatsapp_dispatches") or [])
+        if state.get("channel") == "whatsapp" and body:
+            resp = await self.gateway.send_text_message(
+                SendWhatsAppTextRequest(
+                    to_phone=state["customer_phone"],
+                    body=body,
+                    thread_id=state["thread_id"],
+                )
+            )
+            dispatches.append(resp)
+        return dispatches
+
     async def ingest_stt_node(self, state: MicroCraftState) -> dict[str, Any]:
         """Ingest text or transcribe audio voice note with confidence gate."""
         thread_id = state["thread_id"]
@@ -135,14 +151,7 @@ class MicroCraftNodes:
 
         if stt_res.low_confidence_gate_triggered:
             reply = self.s2_responder.format_low_confidence_stt_reply()
-            if state.get("channel") == "whatsapp":
-                await self.gateway.send_text_message(
-                    SendWhatsAppTextRequest(
-                        to_phone=state["customer_phone"],
-                        body=reply,
-                        thread_id=thread_id,
-                    )
-                )
+            dispatches = await self._maybe_send_whatsapp_reply(state, reply)
             return {
                 "run_id": run_id,
                 "turn_count": turn_count,
@@ -151,6 +160,7 @@ class MicroCraftNodes:
                 "clarification_needed": True,
                 "execution_path": "LOW_CONFIDENCE_STT",
                 "customer_reply": reply,
+                "whatsapp_dispatches": dispatches,
                 "audit_hashes": audit_hashes,
                 "chat_history": [{"role": "assistant", "text": reply}],
                 "trace_events": [trace],
@@ -236,16 +246,7 @@ class MicroCraftNodes:
             chat_history=state.get("chat_history"),
         )
 
-        dispatches = list(state.get("whatsapp_dispatches") or [])
-        if state.get("channel") == "whatsapp":
-            resp = await self.gateway.send_text_message(
-                SendWhatsAppTextRequest(
-                    to_phone=state["customer_phone"],
-                    body=reply,
-                    thread_id=state["thread_id"],
-                )
-            )
-            dispatches.append(resp)
+        dispatches = await self._maybe_send_whatsapp_reply(state, reply)
 
         audit_hashes = list(state.get("audit_hashes") or [])
         rec = self.ledger.append(
@@ -292,16 +293,7 @@ class MicroCraftNodes:
             stt_provider=str(stt_provider),
             menu_summary=menu_summary,
         )
-        dispatches = list(state.get("whatsapp_dispatches") or [])
-        if state.get("channel") == "whatsapp":
-            resp = await self.gateway.send_text_message(
-                SendWhatsAppTextRequest(
-                    to_phone=state["customer_phone"],
-                    body=reply,
-                    thread_id=state["thread_id"],
-                )
-            )
-            dispatches.append(resp)
+        dispatches = await self._maybe_send_whatsapp_reply(state, reply)
         return {
             "execution_path": "CHITCHAT_REPLY",
             "customer_reply": reply,
@@ -512,16 +504,7 @@ class MicroCraftNodes:
                 audio_mime=audio_mime,
                 chat_history=state.get("chat_history"),
             )
-            dispatches = list(state.get("whatsapp_dispatches") or [])
-            if state.get("channel") == "whatsapp":
-                resp = await self.gateway.send_text_message(
-                    SendWhatsAppTextRequest(
-                        to_phone=state["customer_phone"],
-                        body=reply,
-                        thread_id=state["thread_id"],
-                    )
-                )
-                dispatches.append(resp)
+            dispatches = await self._maybe_send_whatsapp_reply(state, reply)
             return {
                 "extraction_result": extraction.model_dump(),
                 "pending_clarification_state": extraction.model_dump(),
@@ -575,11 +558,14 @@ class MicroCraftNodes:
                 ),
                 extra_context=f"Unmatched queries: {unmatched}",
             )
+            dispatches = await self._maybe_send_whatsapp_reply(state, reply)
             return {
                 "matched_lines": [],
                 "unmatched_queries": unmatched,
                 "clarification_needed": True,
                 "customer_reply": reply,
+                "whatsapp_dispatches": dispatches,
+                "chat_history": [{"role": "assistant", "text": reply}],
                 "trace_events": [{"step": "deterministic_engine", "unmatched": unmatched}],
             }
 
@@ -592,11 +578,14 @@ class MicroCraftNodes:
                     missing_fields=["delivery_zone"],
                     suggested_question="لأي منطقة في عمّان أو المحافظات القريبة بتحب نوصلك الطلبية؟",
                 )
+                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
                 return {
                     "matched_lines": [m.model_dump() for m in matched_lines],
                     "clarification_needed": True,
                     "pending_clarification_state": ext.model_dump(),
                     "customer_reply": reply,
+                    "whatsapp_dispatches": dispatches,
+                    "chat_history": [{"role": "assistant", "text": reply}],
                     "trace_events": [
                         {"step": "deterministic_engine", "missing_zone": ext.delivery_zone_raw}
                     ],
@@ -611,11 +600,14 @@ class MicroCraftNodes:
                     ),
                     extra_context=f"Requested zone {zone.name_ar} is unavailable; supported areas: Amman, Zarqa, Salt, or free pickup from Tabarbour.",
                 )
+                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
                 return {
                     "matched_lines": [m.model_dump() for m in matched_lines],
                     "delivery_zone": zone.model_dump(),
                     "clarification_needed": True,
                     "customer_reply": reply,
+                    "whatsapp_dispatches": dispatches,
+                    "chat_history": [{"role": "assistant", "text": reply}],
                     "trace_events": [
                         {"step": "deterministic_engine", "zone_unavailable": zone.zone_id}
                     ],
