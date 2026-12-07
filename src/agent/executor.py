@@ -456,7 +456,6 @@ class PlanExecutor:
         if not matched_lines:
             return {}
 
-        facts = {f["fact_key"]: f["value"] for f in self.ledger.get_facts_for_plan(plan.plan_id)}
         ctx = GuardContext(
             caller="executor_skeleton",
             allowed_tools=frozenset(),
@@ -471,57 +470,56 @@ class PlanExecutor:
         lines_dicts = [m.model_dump() for m in matched_lines]
         out: dict[str, Any] = {}
 
-        if "total_jod" not in facts or "deposit_required_jod" not in facts:
-            watchdog.record_step(1)
-            p_args = {
-                "lines": lines_dicts,
-                "delivery_mode": delivery_mode,
-                "zone_id": zone.zone_id if zone else None,
-            }
-            ok, err = self.guard_chain.check("price_order", p_args, ctx)
-            if not ok:
-                raise PermissionError(err or "Skeleton price_order blocked")
-            p_res = await self.registry.invoke("price_order", p_args)
-            self._record_step_facts(
-                thread_id=thread_id,
-                plan_id=plan.plan_id,
-                tool_name="price_order",
-                args_hash=stable_args_hash(p_args),
-                result=p_res,
-            )
-            out["pricing"] = p_res
+        # Always recompute from trusted matched_lines: planner-step facts are untrusted inputs
+        # and must never preempt deterministic pricing/BOM/slot math.
+        watchdog.record_step(1)
+        p_args = {
+            "lines": lines_dicts,
+            "delivery_mode": delivery_mode,
+            "zone_id": zone.zone_id if zone else None,
+        }
+        ok, err = self.guard_chain.check("price_order", p_args, ctx)
+        if not ok:
+            raise PermissionError(err or "Skeleton price_order blocked")
+        p_res = await self.registry.invoke("price_order", p_args)
+        self._record_step_facts(
+            thread_id=thread_id,
+            plan_id=plan.plan_id,
+            tool_name="price_order",
+            args_hash=stable_args_hash(p_args),
+            result=p_res,
+        )
+        out["pricing"] = p_res
 
-        if "bom_sufficient" not in facts:
-            watchdog.record_step(1)
-            b_args = {"lines": lines_dicts}
-            ok, err = self.guard_chain.check("check_bom", b_args, ctx)
-            if not ok:
-                raise PermissionError(err or "Skeleton check_bom blocked")
-            b_res = await self.registry.invoke("check_bom", b_args)
-            self._record_step_facts(
-                thread_id=thread_id,
-                plan_id=plan.plan_id,
-                tool_name="check_bom",
-                args_hash=stable_args_hash(b_args),
-                result=b_res,
-            )
-            out["inventory_check"] = b_res
+        watchdog.record_step(1)
+        b_args = {"lines": lines_dicts}
+        ok, err = self.guard_chain.check("check_bom", b_args, ctx)
+        if not ok:
+            raise PermissionError(err or "Skeleton check_bom blocked")
+        b_res = await self.registry.invoke("check_bom", b_args)
+        self._record_step_facts(
+            thread_id=thread_id,
+            plan_id=plan.plan_id,
+            tool_name="check_bom",
+            args_hash=stable_args_hash(b_args),
+            result=b_res,
+        )
+        out["inventory_check"] = b_res
 
-        if "oven_slot_available" not in facts:
-            watchdog.record_step(1)
-            s_args = {"lines": lines_dicts, "date_raw": date_raw, "time_raw": time_raw}
-            ok, err = self.guard_chain.check("find_oven_slots", s_args, ctx)
-            if not ok:
-                raise PermissionError(err or "Skeleton find_oven_slots blocked")
-            s_res = await self.registry.invoke("find_oven_slots", s_args)
-            self._record_step_facts(
-                thread_id=thread_id,
-                plan_id=plan.plan_id,
-                tool_name="find_oven_slots",
-                args_hash=stable_args_hash(s_args),
-                result=s_res,
-            )
-            out["oven_slot"] = s_res
+        watchdog.record_step(1)
+        s_args = {"lines": lines_dicts, "date_raw": date_raw, "time_raw": time_raw}
+        ok, err = self.guard_chain.check("find_oven_slots", s_args, ctx)
+        if not ok:
+            raise PermissionError(err or "Skeleton find_oven_slots blocked")
+        s_res = await self.registry.invoke("find_oven_slots", s_args)
+        self._record_step_facts(
+            thread_id=thread_id,
+            plan_id=plan.plan_id,
+            tool_name="find_oven_slots",
+            args_hash=stable_args_hash(s_args),
+            result=s_res,
+        )
+        out["oven_slot"] = s_res
 
         return out
 
