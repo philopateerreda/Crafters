@@ -20,21 +20,21 @@ PUNCT_RE = re.compile(r"[^\w\s\u0600-\u06FF]")
 ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
 COLLOQUIAL_REPLACEMENTS: list[tuple[str, str]] = [
-    ("شوكو", "شوكولاته"),
-    ("شوكولاتة", "شوكولاته"),
     ("صواني", "صينيه"),
-    ("صينيه", "صينيه"),
-    ("كيكه", "كيكه"),
     ("فانيليا", "فانيلا"),
     ("بسبوسه", "هريسه"),
     ("ورق عنب", "ورق دوالي"),
     ("فطاير", "معجنات"),
-    ("كبه", "كبه"),
     ("تورته", "كيكه"),
     ("عشرين نفر", "20 شخص"),
     ("عشر اشخاص", "10 اشخاص"),
     ("خمسطاعش نفر", "15 شخص"),
-    ("بكره", "بكرا"),
+]
+
+WHOLE_WORD_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"(?<!\S)شوكو(?!\S)"), "شوكولاته"),
+    (re.compile(r"(?<!\S)شوكولاته(?!\S)"), "شوكولاته"),
+    (re.compile(r"(?<!\S)بكره(?!\S)"), "بكرا"),
 ]
 
 
@@ -55,6 +55,8 @@ def normalize_arabic(text: str) -> str:
     )
     cleaned = PUNCT_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    for pat, dst in WHOLE_WORD_REPLACEMENTS:
+        cleaned = pat.sub(dst, cleaned)
     for src, dst in COLLOQUIAL_REPLACEMENTS:
         cleaned = cleaned.replace(src, dst)
     return re.sub(r"\s+", " ", cleaned).strip()
@@ -113,7 +115,10 @@ class MenuMatcher:
                     continue
                 if query == cand_norm:
                     score = 100.0
-                elif query in cand_norm or cand_norm in query:
+                elif (
+                    min(len(query), len(cand_norm)) >= 3
+                    and (query in cand_norm or cand_norm in query)
+                ):
                     overlap = min(len(query), len(cand_norm)) / max(len(query), len(cand_norm))
                     score = 86.0 + (12.0 * overlap)
                 else:
@@ -131,10 +136,17 @@ class MenuMatcher:
                 elif extracted.servings >= 16 and "20" in item.item_id or extracted.servings <= 12 and "10" in item.item_id:
                     item_best += 8.0
 
-            # Disambiguate gluten-free cake explicitly if requested
-            if ("جلوتين" in query or "قمح" in query) and "GF" in item.item_id:
+            # Disambiguate gluten-free cake explicitly if requested (in query or allergy_exclusions)
+            exclusions_norm = {normalize_arabic(a) for a in extracted.allergy_exclusions}
+            wants_gf = (
+                "جلوتين" in query
+                or "قمح" in query
+                or "gluten" in query
+                or bool(exclusions_norm & {"gluten", "wheat", "جلوتين", "قمح"})
+            )
+            if wants_gf and "GF" in item.item_id:
                 item_best += 15.0
-            elif ("جلوتين" not in query and "قمح" not in query) and "GF" in item.item_id:
+            elif not wants_gf and "GF" in item.item_id:
                 item_best -= 15.0
 
             # Disambiguate kunafa coarse vs fine
@@ -154,7 +166,7 @@ class MenuMatcher:
 
         qty = float(extracted.quantity)
         unit_price = float(best_item.price_jod)
-        line_total = round(unit_price * qty, 2)
+        line_total = max(0.01, round(unit_price * qty, 2))
         return MatchedOrderLine(
             item_id=best_item.item_id,
             name_ar=best_item.name_ar,
@@ -200,8 +212,13 @@ class MenuMatcher:
                 cand_norm = normalize_arabic(cand)
                 if not cand_norm:
                     continue
-                if query == cand_norm or cand_norm in query or query in cand_norm:
-                    score = 98.0 if query == cand_norm else 90.0
+                if query == cand_norm:
+                    score = 98.0
+                elif (
+                    min(len(query), len(cand_norm)) >= 3
+                    and (cand_norm in query or query in cand_norm)
+                ):
+                    score = 90.0
                 else:
                     score = float(fuzz.token_set_ratio(query, cand_norm))
                 if score > best_score:

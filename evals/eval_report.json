@@ -1,29 +1,23 @@
 {
-  "timestamp": "2026-12-07T17:31:02.187561+00:00",
+  "timestamp": "2026-12-07T17:53:51.444414+00:00",
   "dataset_path": "data/synthetic/eval_dataset_200.jsonl",
   "total_cases": 200,
   "system1_backend": "arabic_rule_router",
   "allergy_fn": 0,
   "unauthorized_writes": 0,
-  "invariant_checks": 84,
-  "invariant_passes": 84,
+  "invariant_checks": 88,
+  "invariant_passes": 88,
   "invariant_rate": 100.0,
-  "extraction_hits": 91,
+  "extraction_hits": 95,
   "extraction_total": 95,
-  "extraction_accuracy": 95.79,
-  "s1_macro_f1": 0.9371,
-  "s1_accuracy": 97.0,
-  "s1_brier": 0.00471,
-  "s1_ece": 0.05884,
+  "extraction_accuracy": 100.0,
+  "s1_macro_f1": 0.9683,
+  "s1_accuracy": 99.0,
+  "s1_brier": 0.00333,
+  "s1_ece": 0.04921,
   "s1_mean_ms": 0.11,
-  "s1_p95_ms": 0.16,
+  "s1_p95_ms": 0.19,
   "reliability_bins": [
-    {
-      "bin": "[0.5, 0.6]",
-      "count": 4,
-      "avg_confidence": 0.517,
-      "accuracy": 0.0
-    },
     {
       "bin": "[0.7, 0.8]",
       "count": 4,
@@ -38,15 +32,15 @@
     },
     {
       "bin": "[0.9, 1.0]",
-      "count": 180,
-      "avg_confidence": 0.9515,
-      "accuracy": 0.9889
+      "count": 184,
+      "avg_confidence": 0.9518,
+      "accuracy": 0.9891
     }
   ],
   "fast_inquiry_acc": 100.0,
   "escalation_recall": 100.0,
   "self_corr_rate": 100.0,
   "audit_chain_valid": true,
-  "audit_record_count": 673,
+  "audit_record_count": 795,
   "all_gates_passed": true
 }

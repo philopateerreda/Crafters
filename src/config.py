@@ -73,6 +73,14 @@ class Settings(BaseSettings):
     telegram_max_audio_bytes: int = Field(default=20 * 1024 * 1024, ge=1024)
     telegram_max_audio_duration_sec: int = Field(default=180, ge=5)
 
+    # Agent Budgets & Watchdog
+    agent_max_steps: int = Field(default=10, ge=1)
+    agent_max_replans: int = Field(default=2, ge=0)
+    agent_max_wall_sec: float = Field(default=25.0, ge=1.0)
+    agent_max_tokens: int = Field(default=24000, ge=500)
+    agent_max_cost_usd: float = Field(default=0.05, ge=0.001)
+    agent_plan_rate_limit_per_min: int = Field(default=6, ge=1)
+
     # Demo & Privacy
     demo_mode: bool = Field(default=False)
     demo_owner_code: str = Field(default="")
@@ -120,6 +128,22 @@ class Settings(BaseSettings):
     @property
     def invoice_dir_path(self) -> Path:
         return self.resolve_path(self.invoice_output_dir)
+
+    @property
+    def gemini_model_chain(self) -> list[str]:
+        """Ordered deduplicated list of configured Gemini models + fallbacks."""
+        extras = [m.strip() for m in self.gemini_fallback_models.split(",") if m.strip()]
+        return list(
+            dict.fromkeys([self.gemini_primary_model, self.gemini_fallback_model, *extras])
+        )
+
+    @property
+    def gemini_planner_chain(self) -> list[str]:
+        """Ordered deduplicated list of configured Gemini planner models + fallbacks."""
+        extras = [m.strip() for m in self.gemini_fallback_models.split(",") if m.strip()]
+        return list(
+            dict.fromkeys([self.gemini_planner_model, self.gemini_primary_model, self.gemini_fallback_model, *extras])
+        )
 
     def ensure_runtime_dirs(self) -> None:
         """Create parent directories for SQLite databases and generated invoices."""

@@ -75,7 +75,8 @@ class DialectSTTService:
             res = self._transcribe_elevenlabs(audio_bytes, filename, validation.duration_sec)
             if res is not None:
                 if (
-                    transcript_hint
+                    primary == "sample_fixture"
+                    and transcript_hint
                     and transcript_hint.strip()
                     and (not res.transcript or res.transcript.startswith("["))
                 ):
@@ -192,16 +193,7 @@ class DialectSTTService:
             + "). Return ONLY the exact spoken transcript text with zero explanation or markdown. "
             "If there is only silence, beep, or unintelligible noise with no speech, return an empty string."
         )
-        models_to_try = list(
-            dict.fromkeys(
-                [
-                    self.settings.gemini_primary_model,
-                    self.settings.gemini_fallback_model,
-                    "gemini-3.5-flash",
-                    "gemini-2.5-flash-lite",
-                ]
-            )
-        )
+        models_to_try = self.settings.gemini_model_chain
         for model_name in models_to_try:
             try:
                 resp = client.models.generate_content(

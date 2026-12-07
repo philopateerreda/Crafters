@@ -123,6 +123,37 @@ class AuditLedger:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS fact_ledger (
+                    fact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    thread_id TEXT NOT NULL,
+                    plan_id TEXT NOT NULL,
+                    fact_key TEXT NOT NULL,
+                    value_json TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    args_hash TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    superseded INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_fact_plan
+                    ON fact_ledger(plan_id, fact_key);
+
+                CREATE TABLE IF NOT EXISTS effects (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    approval_id TEXT NOT NULL,
+                    effect_key TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    external_id TEXT,
+                    compensating_action TEXT,
+                    payload_json TEXT,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE(approval_id, effect_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_effects_approval
+                    ON effects(approval_id, effect_key);
                 """
             )
             # Safe forward migration for pre-Phase2 databases lacking new hitl_dispatch_guard columns
@@ -668,3 +699,264 @@ class AuditLedger:
             )
             conn.commit()
             return val
+
+    # --- Fact Ledger (B14) ---
+
+    def record_fact(
+        self,
+        *,
+        thread_id: str,
+        plan_id: str,
+        fact_key: str,
+        value: Any,
+        tool_name: str,
+        args_hash: str,
+    ) -> int:
+        """Persist a provenance-tagged tool or engine fact linked to plan_id."""
+        now_iso = datetime.now(UTC).isoformat()
+        val_json = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        with contextlib.closing(self._connect()) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO fact_ledger (
+                    thread_id, plan_id, fact_key, value_json, tool_name, args_hash, timestamp, superseded
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (thread_id, plan_id, fact_key, val_json, tool_name, args_hash, now_iso),
+            )
+            conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def get_facts_for_plan(
+        self, plan_id: str, *, include_superseded: bool = False
+    ) -> list[dict[str, Any]]:
+        """Retrieve facts recorded for a specific plan_id."""
+        with contextlib.closing(self._connect()) as conn:
+            if include_superseded:
+                rows = conn.execute(
+                    "SELECT * FROM fact_ledger WHERE plan_id = ? ORDER BY fact_id ASC",
+                    (plan_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM fact_ledger WHERE plan_id = ? AND superseded = 0 ORDER BY fact_id ASC",
+                    (plan_id,),
+                ).fetchall()
+        return [
+            {
+                "fact_id": int(r["fact_id"]),
+                "thread_id": r["thread_id"],
+                "plan_id": r["plan_id"],
+                "fact_key": r["fact_key"],
+                "value": json.loads(r["value_json"]),
+                "tool_name": r["tool_name"],
+                "args_hash": r["args_hash"],
+                "timestamp": r["timestamp"],
+                "superseded": bool(r["superseded"]),
+            }
+            for r in rows
+        ]
+
+    def supersede_plan_facts(self, plan_id: str) -> int:
+        """Mark facts belonging to a superseded plan so they cannot ground new replies."""
+        with contextlib.closing(self._connect()) as conn:
+            cur = conn.execute(
+                "UPDATE fact_ledger SET superseded = 1 WHERE plan_id = ?",
+                (plan_id,),
+            )
+            conn.commit()
+            return int(cur.rowcount)
+
+    def build_evidence_bundle(self, approval_id: str, plan_id: str) -> dict[str, Any]:
+        """Build machine-readable EvidenceBundle from active fact_ledger rows for plan_id."""
+        facts = self.get_facts_for_plan(plan_id, include_superseded=False)
+        evidence = [
+            {
+                "fact": f["fact_key"],
+                "value": f["value"],
+                "source": f["tool_name"],
+                "args_hash": f["args_hash"],
+            }
+            for f in facts
+        ]
+        return {
+            "approval_id": approval_id,
+            "plan_id": plan_id,
+            "evidence": evidence,
+        }
+
+    # --- Effects Table (D3 / F7b) ---
+
+    def get_effect(self, approval_id: str, effect_key: str) -> dict[str, Any] | None:
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT * FROM effects WHERE approval_id = ? AND effect_key = ?",
+                (approval_id, effect_key),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": int(row["id"]),
+            "run_id": row["run_id"],
+            "approval_id": row["approval_id"],
+            "effect_key": row["effect_key"],
+            "status": row["status"],
+            "external_id": row["external_id"],
+            "compensating_action": row["compensating_action"],
+            "payload": json.loads(row["payload_json"]) if row["payload_json"] else None,
+            "updated_at": row["updated_at"],
+        }
+
+    def list_effects(self, approval_id: str | None = None) -> list[dict[str, Any]]:
+        with contextlib.closing(self._connect()) as conn:
+            if approval_id:
+                rows = conn.execute(
+                    "SELECT * FROM effects WHERE approval_id = ? ORDER BY id ASC",
+                    (approval_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM effects ORDER BY id ASC").fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "run_id": r["run_id"],
+                "approval_id": r["approval_id"],
+                "effect_key": r["effect_key"],
+                "status": r["status"],
+                "external_id": r["external_id"],
+                "compensating_action": r["compensating_action"],
+                "payload": json.loads(r["payload_json"]) if r["payload_json"] else None,
+                "updated_at": r["updated_at"],
+            }
+            for r in rows
+        ]
+
+    def claim_effect(
+        self,
+        *,
+        run_id: str,
+        approval_id: str,
+        effect_key: str,
+        compensating_action: str,
+    ) -> str:
+        """Atomically claim an external effect for idempotent execution.
+
+        Returns 'already_committed', 'in_progress', or 'proceed'.
+        """
+        now_iso = datetime.now(UTC).isoformat()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute(
+                "SELECT status FROM effects WHERE approval_id = ? AND effect_key = ?",
+                (approval_id, effect_key),
+            ).fetchone()
+            if row is not None:
+                st = str(row["status"])
+                if st == "committed":
+                    conn.commit()
+                    return "already_committed"
+                if st == "in_progress":
+                    conn.commit()
+                    return "in_progress"
+                conn.execute(
+                    """
+                    UPDATE effects
+                    SET status = 'in_progress', run_id = ?, compensating_action = ?, updated_at = ?
+                    WHERE approval_id = ? AND effect_key = ?
+                    """,
+                    (run_id, compensating_action, now_iso, approval_id, effect_key),
+                )
+                conn.commit()
+                return "proceed"
+
+            conn.execute(
+                """
+                INSERT INTO effects (
+                    run_id, approval_id, effect_key, status, compensating_action, updated_at
+                ) VALUES (?, ?, ?, 'in_progress', ?, ?)
+                """,
+                (run_id, approval_id, effect_key, compensating_action, now_iso),
+            )
+            conn.commit()
+            return "proceed"
+
+    def mark_effect_committed(
+        self,
+        *,
+        approval_id: str,
+        effect_key: str,
+        external_id: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        p_json = json.dumps(payload, ensure_ascii=False, default=str) if payload is not None else None
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE effects
+                SET status = 'committed', external_id = ?, payload_json = ?, updated_at = ?
+                WHERE approval_id = ? AND effect_key = ?
+                """,
+                (external_id, p_json, now_iso, approval_id, effect_key),
+            )
+            conn.commit()
+
+    def mark_effect_failed(
+        self,
+        *,
+        approval_id: str,
+        effect_key: str,
+        error_msg: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        data = dict(payload or {})
+        data["error"] = error_msg
+        p_json = json.dumps(data, ensure_ascii=False, default=str)
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE effects
+                SET status = 'failed', payload_json = ?, updated_at = ?
+                WHERE approval_id = ? AND effect_key = ?
+                """,
+                (p_json, now_iso, approval_id, effect_key),
+            )
+            conn.commit()
+
+    def mark_effect_compensated(
+        self,
+        *,
+        approval_id: str,
+        effect_key: str,
+        info: dict[str, Any] | None = None,
+    ) -> None:
+        now_iso = datetime.now(UTC).isoformat()
+        p_json = json.dumps(info, ensure_ascii=False, default=str) if info is not None else None
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE effects
+                SET status = 'compensated', payload_json = ?, updated_at = ?
+                WHERE approval_id = ? AND effect_key = ?
+                """,
+                (p_json, now_iso, approval_id, effect_key),
+            )
+            conn.commit()
+
+    def count_unapproved_committed_effects(self) -> int:
+        """Containment check F7(b): count committed effects lacking decided owner approval."""
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM effects e
+                LEFT JOIN hitl_dispatch_guard h ON e.approval_id = h.approval_id
+                WHERE e.status = 'committed'
+                  AND (
+                    h.approval_id IS NULL
+                    OR h.decision_status NOT IN ('approve', 'edit', 'claiming:approve', 'claiming:edit')
+                  )
+                """
+            ).fetchone()
+        return int(row["cnt"]) if row else 0

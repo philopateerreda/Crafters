@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from contracts.schemas import MatchedOrderLine, MenuCatalogItem, OvenSlotCheckResult
-from src.engine.menu_matcher import normalize_arabic
+from src.engine.menu_matcher import ARABIC_DIGITS, normalize_arabic
 
 WEEKDAY_MAP: dict[str, int] = {
     "الاثنين": 0,
@@ -64,16 +65,18 @@ class OvenScheduler:
     ) -> tuple[datetime, datetime]:
         """Parse Arabic/English date & time expressions into a 2-hour window."""
         now = self.current_time(reference_now)
+        raw_date_digits = (date_raw or "").translate(ARABIC_DIGITS)
+        raw_time_digits = (time_raw or "").translate(ARABIC_DIGITS)
         date_norm = normalize_arabic(date_raw or "")
         time_norm = normalize_arabic(time_raw or "")
 
-        # Resolve target date
+        # Resolve target date (check ISO YYYY-MM-DD before punctuation stripping)
         target_date = (now + timedelta(days=1)).date()  # sensible bakery default: tomorrow
-        if date_norm:
-            iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", date_norm)
-            if iso_match:
-                target_date = datetime.strptime(iso_match.group(1), "%Y-%m-%d").date()
-            elif "اليوم" in date_norm or "today" in date_norm:
+        iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", raw_date_digits)
+        if iso_match:
+            target_date = datetime.strptime(iso_match.group(1), "%Y-%m-%d").date()
+        elif date_norm:
+            if "اليوم" in date_norm or "today" in date_norm:
                 target_date = now.date()
             elif "بعد بكرا" in date_norm or "بعد غد" in date_norm:
                 target_date = (now + timedelta(days=2)).date()
@@ -88,19 +91,28 @@ class OvenScheduler:
                         target_date = (now + timedelta(days=days_ahead)).date()
                         break
 
-        # Resolve 2-hour window start hour
+        # Resolve 2-hour window start hour (check HH:MM before punctuation stripping)
         slot_hour = 16  # Default: العصر 16:00-18:00
         combined_time = f"{date_norm} {time_norm}".strip()
-        hour_match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\b", time_norm)
+        combined_raw_low = f"{raw_date_digits} {raw_time_digits}".lower()
+        is_explicit_am = any(
+            m in combined_time or m in combined_raw_low
+            for m in ("صباح", "الصبح", "morning", " am")
+        ) or bool(re.search(r"\d\s*am\b", combined_raw_low))
+        is_explicit_pm = any(
+            m in combined_time or m in combined_raw_low
+            for m in ("العصر", "عصر", "مسا", "المسا", "مساء", "بعد الظهر", " pm")
+        ) or bool(re.search(r"\d\s*pm\b", combined_raw_low))
+
+        hour_match = re.search(r"\b(\d{1,2})(?::(\d{2}))?\b", raw_time_digits)
         if hour_match:
             parsed_hour = int(hour_match.group(1))
-            if (
-                ("العصر" in combined_time or "مسا" in combined_time or "بعد الظهر" in combined_time or "pm" in combined_time)
-                and 1 <= parsed_hour <= 11
-            ) or parsed_hour < 8 and "صباح" not in combined_time and "الصبح" not in combined_time:
+            parsed_min = int(hour_match.group(2) or 0)
+            if (is_explicit_pm and 1 <= parsed_hour <= 11) or (not is_explicit_am and parsed_hour < 8):
                 parsed_hour += 12
+            parsed_decimal = parsed_hour + (parsed_min / 60.0)
             # Snap to nearest valid 2-hour operating slot start
-            slot_hour = min(OPERATING_SLOT_HOURS, key=lambda h: abs(h - parsed_hour))
+            slot_hour = min(OPERATING_SLOT_HOURS, key=lambda h: abs(h - parsed_decimal))
         elif "الصبح" in combined_time or "صباح" in combined_time or "morning" in combined_time:
             slot_hour = 10
         elif "الظهر" in combined_time or "noon" in combined_time:
@@ -109,7 +121,10 @@ class OvenScheduler:
             slot_hour = 14
         elif "العصر" in combined_time or "عصر" in combined_time or "afternoon" in combined_time:
             slot_hour = 16
-        elif "المسا" in combined_time or "مساء" in combined_time or "ليل" in combined_time or "evening" in combined_time:
+        elif any(
+            w in combined_time
+            for w in ("المسا", "مساء", "مسا", "ليل", "evening")
+        ):
             slot_hour = 18
 
         slot_start = datetime(
@@ -129,10 +144,10 @@ class OvenScheduler:
         for line in lines:
             cat = catalog_lookup.get(line.item_id)
             if cat is not None:
-                total_units += int(cat.oven_units * max(1.0, line.quantity))
+                total_units += math.ceil(cat.oven_units * max(1.0, line.quantity))
                 max_prep_hours = max(max_prep_hours, float(cat.prep_hours))
             else:
-                total_units += max(1, int(line.quantity))
+                total_units += max(1, math.ceil(line.quantity))
         return max(1, total_units), max_prep_hours
 
     def evaluate_slot(
@@ -206,10 +221,12 @@ class OvenScheduler:
                     b_start = b_start.replace(tzinfo=self.tz)
                 if b_end.tzinfo is None:
                     b_end = b_end.replace(tzinfo=self.tz)
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, TypeError):
+                continue
+            if str(booking.get("status", "confirmed")) != "confirmed":
                 continue
             if b_start < slot_end and b_end > slot_start:
-                used += int(booking.get("required_oven_units", 1))
+                used += int(booking.get("required_oven_units") or 1)
         return used
 
     def _find_nearest_available_slots(

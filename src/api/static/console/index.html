@@ -18,6 +18,7 @@
     <div class="status-badges">
       <span id="healthBadge" class="badge badge-ok">النظام: جاري الفحص...</span>
       <span id="auditBadge" class="badge badge-neutral">سلسلة SHA-256: —</span>
+      <button id="pauseToggleBtn" class="btn btn-sm btn-outline" type="button">⏸️ إيقاف الكتابة</button>
       <button id="verifyAuditBtn" class="btn btn-sm btn-outline" type="button">فحص سلسلة التدقيق 🔍</button>
     </div>
   </header>
@@ -72,6 +73,8 @@
         <div class="composer-actions">
           <button id="sendMsgBtn" class="btn btn-primary" type="submit">إرسال ➤</button>
           <button id="recordMicBtn" class="btn btn-accent" type="button">🎙️ اضغط للتسجيل الصوتي</button>
+          <button id="uploadAudioBtn" class="btn btn-outline" type="button">📎 رفع ملف صوتي</button>
+          <input id="audioUploadInput" type="file" accept="audio/*" class="hidden" />
           <select id="sttProviderSelect" class="stt-select" title="مزود الصوت">
             <option value="auto">الصوت: ElevenLabs → Gemini</option>
             <option value="gemini">الصوت: Gemini Audio مباشر</option>
@@ -99,13 +102,24 @@
         </div>
 
         <div class="trace-card">
+          <h3>🤖 المخطط الذاتي وسلسلة الحراس (Planner + Guards)</h3>
+          <div id="planBox" class="card-body muted">لا توجد خطة تنفيذ نشطة بعد.</div>
+        </div>
+
+        <div class="trace-card">
           <h3>🧮 الطبقة الثانية: المحرك الحتمي (Python + Pydantic)</h3>
           <div id="detBox" class="card-body muted">الأسعار، العربون، المخزون (BOM)، وسعة الفرن تحسب حتمياً هنا بدون أي صلاحية للـ LLM.</div>
         </div>
 
         <div class="trace-card">
-          <h3>🔗 خطوات التنفيذ وسجل التدقيق (LangGraph + SHA-256)</h3>
+          <h3>🛡️ حزمة الأدلة والتحقق (Evidence &amp; Verification)</h3>
+          <div id="evidenceBox" class="card-body muted">ستظهر هنا الحقائق الموثقة (fact_ledger)، فحص الجاهزية، وتقرير التحقق بعد التنفيذ.</div>
+        </div>
+
+        <div class="trace-card">
+          <h3>🔗 خطوات التنفيذ وبث SSE الحي (LangGraph + SHA-256)</h3>
           <div id="stepsBox" class="card-body muted">لم يتم تنفيذ مسار بعد.</div>
+          <div id="sseLiveBox" class="sse-feed muted"></div>
         </div>
       </div>
     </section>
@@ -117,18 +131,25 @@
         <span id="hitlStatusBadge" class="badge badge-neutral">لا يوجد انتظار</span>
       </div>
 
+      <div id="pendingHitlBar" class="pending-switcher hidden">
+        <label for="pendingHitlSelect">بطاقات معلقة:</label>
+        <select id="pendingHitlSelect"></select>
+      </div>
+
       <div id="hitlCardContainer" class="hitl-box muted">
         عند وصول أي طلبية أو تصعيد، ستتوقف LangGraph عبر <code>interrupt()</code> وتظهر بطاقة الاعتماد التفاعلية هنا.
       </div>
 
       <div id="verifiedOutputsBox" class="outputs-box">
-        <div class="section-label">المخرجات الموثقة (MCP Servers):</div>
+        <div class="section-label">المخرجات الموثقة (MCP Servers &amp; Effects):</div>
         <div id="invoiceLinkBox" class="invoice-banner hidden"></div>
 
         <div class="tabs">
           <button class="tab-btn active" data-tab="orders" type="button">الطلبيات (Sheets)</button>
-          <button class="tab-btn" data-tab="calendar" type="button">جدول الفرن (Calendar)</button>
-          <button class="tab-btn" data-tab="outbox" type="button">رسائل واتساب (Outbox)</button>
+          <button class="tab-btn" data-tab="calendar" type="button">الفرن (Calendar)</button>
+          <button class="tab-btn" data-tab="telegram" type="button">تيليجرام (Primary)</button>
+          <button class="tab-btn" data-tab="outbox" type="button">واتساب (Outbox)</button>
+          <button class="tab-btn" data-tab="effects" type="button">الآثار (Effects)</button>
         </div>
         <div id="recordsContent" class="records-list">جاري التحميل...</div>
       </div>

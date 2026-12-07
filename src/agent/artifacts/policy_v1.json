@@ -1,0 +1,9 @@
+{
+  "policy_version": "routing-policy-v2.0.0",
+  "allergy_risk_threshold": 0.25,
+  "escalation_prob_threshold": 0.55,
+  "fast_inquiry_min_prob": 0.85,
+  "disambiguate_min_prob": 0.70,
+  "conformal_alpha": 0.10,
+  "mandatory_skeleton": ["match_menu", "price_order", "find_oven_slots", "check_bom"]
+}

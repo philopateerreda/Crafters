@@ -53,5 +53,16 @@ class MicroCraftState(TypedDict, total=False):
     whatsapp_dispatches: list[dict[str, Any]]
     audit_hashes: list[str]
 
+    # Phase B Agent Subgraph State
+    active_plan_id: str | None
+    agent_plan: dict[str, Any] | None
+    evidence_bundle: dict[str, Any] | None
+    dry_run_report: dict[str, Any] | None
+    verification_report: dict[str, Any] | None
+    planner_mode: str | None
+    active_phases: list[str]
+    multi_intent_summary: str | None
+    simulate_crash_after_effect: str | None
+
     chat_history: Annotated[list[dict[str, str]], operator.add]
     trace_events: Annotated[list[dict[str, Any]], operator.add]

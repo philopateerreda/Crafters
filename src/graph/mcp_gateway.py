@@ -103,6 +103,25 @@ class MCPToolGateway:
             res = await client.call_tool("deduct_inventory_bom", {"request": req.model_dump()})
             return dict(_extract_result(res))
 
+    async def record_procurement_list_async(
+        self,
+        procurement_id: str,
+        target_date: str,
+        items: list[IngredientRequirement],
+        estimated_cost_jod: float,
+    ) -> dict[str, Any]:
+        async with Client(sheets_mcp) as client:
+            res = await client.call_tool(
+                "record_procurement_list",
+                {
+                    "procurement_id": procurement_id,
+                    "target_date": target_date,
+                    "items": [i.model_dump() for i in items],
+                    "estimated_cost_jod": estimated_cost_jod,
+                },
+            )
+            return dict(_extract_result(res))
+
     def record_procurement_list(
         self,
         procurement_id: str,

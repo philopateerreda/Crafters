@@ -132,7 +132,7 @@ class InventoryEngine:
                 _ = stock
 
         return InventoryCheckResult(
-            sufficient=len(base_check.shortages) == 0,
+            sufficient=(len(augmented_shortages) == 0),
             requirements=base_check.requirements,
             shortages=augmented_shortages,
             procurement_estimated_cost_jod=round(procurement_cost, 2),

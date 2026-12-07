@@ -32,18 +32,12 @@ def _route_after_s1(state: MicroCraftState) -> str:
         return "owner_ops_aggregate"
     if route == "OWNER_ESCALATE":
         return "prepare_escalation"
-    return "system2_extract"
+    return "agent_plan_execute"
 
 
-def _route_after_extract(state: MicroCraftState) -> str:
-    if state.get("clarification_needed"):
-        return "end_clarify"
-    return "deterministic_engine"
-
-
-def _route_after_engine(state: MicroCraftState) -> str:
-    if state.get("clarification_needed"):
-        return "end_clarify"
+def _route_after_agent(state: MicroCraftState) -> str:
+    if state.get("clarification_needed") or not state.get("approval_card"):
+        return "end_agent_reply"
     return "dispatch_approval_card"
 
 
@@ -66,8 +60,7 @@ def build_state_graph(nodes: MicroCraftNodes) -> StateGraph:
     builder.add_node("chitchat", nodes.chitchat_node)
     builder.add_node("owner_ops_aggregate", nodes.owner_ops_aggregate_node)
     builder.add_node("prepare_escalation", nodes.prepare_escalation_node)
-    builder.add_node("system2_extract", nodes.system2_extract_node)
-    builder.add_node("deterministic_engine", nodes.deterministic_engine_node)
+    builder.add_node("agent_plan_execute", nodes.agent_plan_execute_node)
     builder.add_node("dispatch_approval_card", nodes.dispatch_approval_card_node)
     builder.add_node("await_owner_decision", nodes.await_owner_decision_node)
     builder.add_node("recompute_hitl_patch", nodes.recompute_hitl_patch_node)
@@ -88,7 +81,7 @@ def build_state_graph(nodes: MicroCraftNodes) -> StateGraph:
             "chitchat": "chitchat",
             "owner_ops_aggregate": "owner_ops_aggregate",
             "prepare_escalation": "prepare_escalation",
-            "system2_extract": "system2_extract",
+            "agent_plan_execute": "agent_plan_execute",
         },
     )
     builder.add_edge("fast_inquiry", END)
@@ -97,14 +90,9 @@ def build_state_graph(nodes: MicroCraftNodes) -> StateGraph:
     builder.add_edge("prepare_escalation", "dispatch_approval_card")
 
     builder.add_conditional_edges(
-        "system2_extract",
-        _route_after_extract,
-        {"end_clarify": END, "deterministic_engine": "deterministic_engine"},
-    )
-    builder.add_conditional_edges(
-        "deterministic_engine",
-        _route_after_engine,
-        {"end_clarify": END, "dispatch_approval_card": "dispatch_approval_card"},
+        "agent_plan_execute",
+        _route_after_agent,
+        {"end_agent_reply": END, "dispatch_approval_card": "dispatch_approval_card"},
     )
     builder.add_edge("dispatch_approval_card", "await_owner_decision")
     builder.add_conditional_edges(
@@ -174,6 +162,7 @@ class MicroCraftWorkflowEngine:
         run_id: str | None = None,
         chat_id: str | None = None,
         is_owner: bool = False,
+        simulate_crash_after_effect: str | None = None,
     ) -> dict[str, Any]:
         """Run a customer or owner turn through LangGraph until END or HITL interrupt()."""
         graph = await self._ensure_started()
@@ -203,6 +192,10 @@ class MicroCraftWorkflowEngine:
             "calendar_booking": None,
             "invoice_result": None,
             "whatsapp_dispatches": [],
+            "dry_run_report": None,
+            "verification_report": None,
+            "multi_intent_summary": None,
+            "simulate_crash_after_effect": simulate_crash_after_effect,
         }
 
         result = await graph.ainvoke(input_state, config=config)
@@ -297,4 +290,11 @@ class MicroCraftWorkflowEngine:
             "whatsapp_dispatches": state.get("whatsapp_dispatches", []),
             "audit_hashes": state.get("audit_hashes", []),
             "trace_events": state.get("trace_events", []),
+            "active_plan_id": state.get("active_plan_id"),
+            "agent_plan": state.get("agent_plan"),
+            "evidence_bundle": state.get("evidence_bundle"),
+            "dry_run_report": state.get("dry_run_report"),
+            "verification_report": state.get("verification_report"),
+            "planner_mode": state.get("planner_mode"),
+            "active_phases": state.get("active_phases", []),
         }

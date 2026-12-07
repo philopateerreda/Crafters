@@ -89,7 +89,11 @@ class System1Router:
         if pipe is None:
             return None
         t0 = time.perf_counter()
-        raw_scores = pipe(text, truncation=True)
+        try:
+            raw_scores = pipe(text, truncation=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Laya inference failed (%s); falling back.", exc)
+            return None
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         rows = raw_scores[0] if raw_scores and isinstance(raw_scores[0], list) else raw_scores
         probs = {intent: 0.0 for intent in ALL_INTENTS}
@@ -121,7 +125,7 @@ class System1Router:
             "out_of_scope_or_chitchat": "Greeting, thanks, or off-topic message unrelated to ordering",
         }
         payload = {
-            "model": "openjev-latest",
+            "model": self.settings.openjev_model,
             "state": text,
             "questions": {
                 "intent": {"type": "choice", "criteria": criteria},
@@ -237,10 +241,9 @@ class System1Router:
         if any(m in norm or m in raw_lower for m in cancel_markers):
             logits["cancel_or_refund"] += 4.8
 
-        # Complaint / issue
+        # Complaint / issue (guard against food names like "معجنات مشكلة")
         complaint_markers = [
             "شكوي",
-            "مشكله",
             "خربان",
             "بارد",
             "متاخر",
@@ -255,7 +258,13 @@ class System1Router:
             "wrong order",
             "spoiled",
         ]
-        if any(m in norm or m in raw_lower for m in complaint_markers):
+        has_issue_word = bool(
+            re.search(
+                r"(?<!معجنات\s)(?<!حلويات\s)(?<!بقلاوه\s)(?<!فطاير\s)\bمشكله\b",
+                norm,
+            )
+        )
+        if has_issue_word or any(m in norm or m in raw_lower for m in complaint_markers):
             logits["complaint_or_issue"] += 5.5
 
         # Repeat last order
@@ -439,8 +448,9 @@ class System1Router:
         top_intent: System1Intent = sorted_items[0][0]  # type: ignore[assignment]
         max_prob = float(sorted_items[0][1])
 
+        conformal_cutoff = min(0.25, max(0.05, float(self.settings.laya_alpha) * 1.8))
         prediction_set = [
-            intent for intent, p in sorted_items if p >= CONFORMAL_THRESHOLD_PROB
+            intent for intent, p in sorted_items if p >= conformal_cutoff
         ]
         if not prediction_set:
             prediction_set = [top_intent]

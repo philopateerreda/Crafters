@@ -38,11 +38,45 @@ ALLERGY_KEYWORDS = [
 
 ALLERGY_REGEX = re.compile(
     r"(?:حساسيه|حساسية|بدون\s+جوز|بلا\s+جوز|بدون\s+فستق|بدون\s+مكسرات|"
-    r"فستق|جلوتين|غلوتين|لاكتوز|مكسرات|لوز|بندق|صويا|سمسم|"
-    r"\ballerg(?:y|ic)\b|\bgluten\b|\blactose\b|\bnuts?\b|\bwalnut\b|"
+    r"فول\s+سوداني|فستق\s+عبيد|فستق|جلوتين|غلوتين|لاكتوز|مكسرات|لوز|بندق|صويا|سمسم|"
+    r"\ballerg(?:y|ic)\b|\bgluten\b|\blactose\b|\bnuts?\b|\bpeanuts?\b|\bwalnut\b|"
     r"\bpistachio\b|\balmond\b|\bhazelnut\b|\bsoy\b)",
     re.IGNORECASE,
 )
+
+
+def is_compound_multi_intent(raw_text: str) -> bool:
+    """Detect compound multi-intent turns (e.g. order + fee inquiry + cancel)."""
+    norm = normalize_arabic(raw_text)
+    low = raw_text.lower()
+    order_verbs = (
+        "بدي",
+        "اطلب",
+        "طلبية",
+        "احجز",
+        "احجزيلي",
+        "ابعتولي",
+        "ابعثولي",
+        "جهزولي",
+        "اعملولي",
+        "وصلولي",
+        "بعتولي",
+        "ارسلي",
+        "order ",
+        "bedi ",
+        "biddi ",
+    )
+    has_order = any(w in norm or w in low for w in order_verbs)
+    has_inquiry = any(
+        w in norm or w in low
+        for w in ("قديش", "بكم", "كم سعر", "كم التوصيل", "التوصيل", "delivery fee", "what's the", "how much")
+    )
+    has_cancel = any(
+        w in norm or w in low
+        for w in ("الغي", "لغيلها", "الغاء", "cancel", "كنسل", "استرداد")
+    )
+    active_dims = int(has_order) + int(has_inquiry) + int(has_cancel)
+    return active_dims >= 2 and (has_order or (has_inquiry and has_cancel))
 
 
 def detect_allergy_triggers(text: str) -> list[str]:
@@ -87,6 +121,19 @@ def evaluate_routing_policy(
         )
 
     max_prob = max(triage.intent_probs.values()) if triage.intent_probs else 0.0
+    compound_multi = is_compound_multi_intent(raw_text)
+
+    # Compound multi-intent turns (e.g. order + inquiry + cancel) must enter the Agent Planner
+    # rather than short-circuiting to pure ESCALATE or pure FAST_INQUIRY.
+    if compound_multi:
+        reasons.append("Compound multi-intent message routed to agent decomposition")
+        return PolicyDecision(
+            route="S2_DISAMBIGUATE",
+            allergy_flag=allergy_flag,
+            allergy_triggers=merged_triggers,
+            max_prob=max_prob,
+            reasons=reasons,
+        )
 
     # Priority 1 & 2: Cancel/complaint or explicit escalation
     if (

@@ -448,3 +448,28 @@ code {
   padding: 1px 4px;
   border-radius: 4px;
 }
+
+.pending-switcher {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 0.8rem;
+}
+
+.pending-switcher select {
+  flex: 1;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.sse-feed {
+  margin-top: 6px;
+  max-height: 90px;
+  overflow-y: auto;
+  font-size: 0.72rem;
+  border-top: 1px dashed var(--border);
+  padding-top: 4px;
+}

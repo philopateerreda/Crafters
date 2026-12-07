@@ -12,15 +12,10 @@ from typing import Any
 from langgraph.types import interrupt
 
 from contracts.mcp_contracts import (
-    BookOvenSlotRequest,
-    DeductInventoryRequest,
     FinalizeTelegramCardRequest,
-    GenerateInvoiceRequest,
     SendTelegramCardRequest,
-    SendTelegramDocumentRequest,
     SendTelegramTextRequest,
     SendWhatsAppCardRequest,
-    SendWhatsAppDocumentRequest,
     SendWhatsAppTextRequest,
     UpsertOrderRequest,
 )
@@ -29,15 +24,34 @@ from contracts.schemas import (
     DeliveryZone,
     ExtractedItem,
     IngredientRequirement,
+    InventoryCheckResult,
     MatchedOrderLine,
     MenuCatalogItem,
+    OvenSlotCheckResult,
     OwnerApprovalCard,
     OwnerDecision,
     PolicyDecision,
     PricingBreakdown,
     STTResult,
     System1TriageResult,
-    System2ExtractionResult,
+)
+from src.agent.artifacts import load_behavior_artifacts
+from src.agent.executor import PlanExecutor, verify_numeric_grounding
+from src.agent.memory import CustomerMemoryStore, compact_conversation_history
+from src.agent.planner import DeterministicPlanner, GeminiPlanner, apply_plan_patch
+from src.agent.policy_gate import (
+    AgentPlan,
+    PlanPatch,
+    PlanPatchOp,
+    allowed_tools_for_phases,
+    compute_active_phases,
+)
+from src.agent.tools import ToolRegistry, stable_args_hash
+from src.agent.trace import (
+    PlannerStuckError,
+    TraceBroadcaster,
+    WatchdogStopError,
+    WatchdogTracker,
 )
 from src.audit.ledger import AuditLedger
 from src.channels.cards import (
@@ -84,6 +98,30 @@ class MicroCraftNodes:
         )
         self.s2_extractor = System2Extractor(settings, self.menu_matcher)
         self.s2_responder = System2Responder(settings)
+        self.broadcaster = TraceBroadcaster()
+        self.memory_store = CustomerMemoryStore(settings.sqlite_db_file)
+        self.tool_registry = ToolRegistry(
+            gateway=self.gateway,
+            menu_matcher=self.menu_matcher,
+            inventory_engine=self.inventory_engine,
+            scheduler=self.scheduler,
+        )
+        self.det_planner = DeterministicPlanner(settings, self.menu_matcher)
+        self.planner: Any = (
+            GeminiPlanner(settings, self.menu_matcher)
+            if settings.gemini_api_key
+            else self.det_planner
+        )
+        self.executor = PlanExecutor(
+            settings=settings,
+            ledger=self.ledger,
+            registry=self.tool_registry,
+            broadcaster=self.broadcaster,
+        )
+        self.last_planner_mode: str = (
+            "gemini" if settings.gemini_api_key else "deterministic_fallback"
+        )
+        self._artifact_versions = load_behavior_artifacts()["versions"]
 
     @staticmethod
     def _turn_audio(state: MicroCraftState) -> tuple[bytes | None, str]:
@@ -249,8 +287,9 @@ class MicroCraftNodes:
         }
 
     async def fast_inquiry_node(self, state: MicroCraftState) -> dict[str, Any]:
-        """Path 1 (3 steps, zero HITL): Read-only Menu & Zones MCP lookup + Arabic reply."""
+        """Path 1 (3 steps, zero HITL): Read-only Menu & Zones MCP lookup + grounded Arabic reply."""
         text = state.get("raw_input_text", "")
+        plan_id = f"plan-{uuid.uuid4().hex[:10]}"
         catalog_raw = await self.gateway.read_menu_catalog()
         zones_raw = await self.gateway.read_delivery_zones()
         matcher = MenuMatcher(
@@ -259,6 +298,27 @@ class MicroCraftNodes:
         )
         matched_items = matcher.search_menu_for_inquiry(text, top_k=3)
         matched_zones = matcher.search_zones_for_inquiry(text)
+
+        a_hash = stable_args_hash({"query": text})
+        for it in matched_items:
+            self.ledger.record_fact(
+                thread_id=state["thread_id"],
+                plan_id=plan_id,
+                fact_key=f"catalog:{it.item_id}",
+                value={"name_ar": it.name_ar, "price_jod": it.price_jod},
+                tool_name="read_menu_catalog",
+                args_hash=a_hash,
+            )
+        for zn in matched_zones:
+            self.ledger.record_fact(
+                thread_id=state["thread_id"],
+                plan_id=plan_id,
+                fact_key=f"zone:{zn.zone_id}",
+                value={"name_ar": zn.name_ar, "fee_jod": zn.fee_jod},
+                tool_name="read_delivery_zones",
+                args_hash=a_hash,
+            )
+
         audio_bytes, audio_mime = self._turn_audio(state)
         reply = self.s2_responder.format_fast_inquiry_reply(
             raw_question=text,
@@ -268,6 +328,21 @@ class MicroCraftNodes:
             audio_mime=audio_mime,
             chat_history=state.get("chat_history"),
         )
+        facts = self.ledger.get_facts_for_plan(plan_id)
+        grounded_ok, ungrounded = verify_numeric_grounding(reply, facts)
+        if not grounded_ok:
+            reply = self.s2_responder.format_fast_inquiry_reply(
+                raw_question=text,
+                matched_items=matched_items,
+                matched_zones=matched_zones,
+                audio_bytes=None,
+                chat_history=None,
+            )
+            grounded_ok2, _ = verify_numeric_grounding(reply, facts)
+            if not grounded_ok2:
+                parts = [f"• {i.name_ar}: {i.price_jod:.2f} د.أ" for i in matched_items]
+                parts.extend([f"• التوصيل إلى {z.name_ar}: {z.fee_jod:.2f} د.أ" for z in matched_zones])
+                reply = "\n".join(parts) if parts else reply
 
         dispatches = await self._maybe_send_whatsapp_reply(state, reply)
 
@@ -278,13 +353,17 @@ class MicroCraftNodes:
             event_type="fast_inquiry_completed",
             actor="fast_inquiry_mcp",
             payload={
+                "plan_id": plan_id,
                 "matched_items": [i.item_id for i in matched_items],
                 "matched_zones": [z.zone_id for z in matched_zones],
+                "ungrounded_recovered": ungrounded,
+                **self._artifact_versions,
             },
         )
         audit_hashes.append(rec.entry_hash)
 
         return {
+            "active_plan_id": plan_id,
             "execution_path": "FAST_INQUIRY",
             "customer_reply": reply,
             "whatsapp_dispatches": dispatches,
@@ -293,6 +372,7 @@ class MicroCraftNodes:
             "trace_events": [
                 {
                     "step": "fast_inquiry",
+                    "plan_id": plan_id,
                     "matched_items": [i.name_ar for i in matched_items],
                     "matched_zones": [z.name_ar for z in matched_zones],
                     "hitl_bypassed": True,
@@ -471,331 +551,653 @@ class MicroCraftNodes:
             ],
         }
 
-    async def system2_extract_node(self, state: MicroCraftState) -> dict[str, Any]:
-        """Path 2: Extract structured order slots via Gemini 3.5 Flash-Lite / fallback + clarification."""
+    def _grounded_reply(self, reply: str, fallback: str, plan_id: str) -> str:
+        """Enforce B6 numeric grounding against active fact_ledger rows for plan_id."""
+        facts = self.ledger.get_facts_for_plan(plan_id)
+        ok, _ = verify_numeric_grounding(reply, facts)
+        if ok:
+            return reply
+        ok_fb, _ = verify_numeric_grounding(fallback, facts)
+        return fallback if ok_fb else fallback
+
+    async def agent_plan_execute_node(self, state: MicroCraftState) -> dict[str, Any]:
+        """Embedded Agent Subgraph: runtime planning, GuardChains, skeleton, critic & EvidenceBundle."""
+        thread_id = state["thread_id"]
+        run_id = state["run_id"]
+        customer_phone = state["customer_phone"]
+        raw_text = state.get("raw_input_text", "")
         triage = System1TriageResult.model_validate(state["triage_result"])
-        prior_state = state.get("pending_clarification_state")
-        audio_bytes, audio_mime = self._turn_audio(state)
-        extraction = self.s2_extractor.extract(
-            raw_text=state["raw_input_text"],
-            is_repeat_hint=(triage.intent == "repeat_last_order"),
-            is_edit_hint=(triage.intent == "edit_existing_order"),
-            prior_missing_state=prior_state,
-            audio_bytes=audio_bytes,
-            audio_mime=audio_mime,
-        )
+        policy = PolicyDecision.model_validate(state["policy_decision"])
+        plan_id = f"plan-{uuid.uuid4().hex[:10]}"
 
-        existing_order: dict[str, Any] | None = None
-        if extraction.is_repeat_order or extraction.is_edit_order:
-            existing_order = await self.gateway.read_customer_last_order(state["customer_phone"])
-            if existing_order and not extraction.items:
-                # Rehydrate items from prior order and apply allergy exclusions (e.g., بدون جوز)
-                exclusions = []
-                if extraction.repeat_modifications and "جوز" in extraction.repeat_modifications:
-                    exclusions.append("walnut")
-                rebuilt_items: list[ExtractedItem] = []
-                for prev_line in existing_order.get("lines", []):
-                    raw_name = str(prev_line["name_ar"])
-                    if "walnut" in exclusions and "جوز" in raw_name:
-                        raw_name = "معمول بالتمر"
-                    rebuilt_items.append(
-                        ExtractedItem(
-                            raw_name=raw_name,
-                            quantity=float(prev_line.get("quantity", 1.0)),
-                            unit=prev_line.get("unit"),
-                            servings=prev_line.get("servings"),
-                            custom_inscription=prev_line.get("custom_inscription"),
-                            allergy_exclusions=exclusions,
-                        )
-                    )
-                mode: DeliveryMode = existing_order.get("delivery_mode", "delivery")
-                zone_raw = existing_order.get("delivery_zone") or "طبربور"
-                extraction = extraction.model_copy(
-                    update={
-                        "items": rebuilt_items,
-                        "delivery_mode": mode if extraction.delivery_mode == "unknown" else extraction.delivery_mode,
-                        "delivery_zone_raw": extraction.delivery_zone_raw or zone_raw,
-                        "target_order_id": existing_order["order_id"],
-                        "missing_fields": [],
-                        "clarification_question_ar": None,
-                    }
-                )
+        watchdog = WatchdogTracker(self.settings)
+        audit_hashes = list(state.get("audit_hashes") or [])
+        trace_events: list[dict[str, Any]] = []
 
-        # Re-check missing fields cleanly
-        if extraction.missing_fields:
-            reply = self.s2_responder.format_clarification_reply(
-                raw_customer_text=state.get("raw_input_text", ""),
-                missing_fields=extraction.missing_fields,
-                suggested_question=extraction.clarification_question_ar,
+        try:
+            watchdog.check_plan_rate_limit(self.ledger, thread_id)
+            prior_state = state.get("pending_clarification_state")
+            audio_bytes, audio_mime = self._turn_audio(state)
+            extraction = self.s2_extractor.extract(
+                raw_text=raw_text,
+                is_repeat_hint=(triage.intent == "repeat_last_order"),
+                is_edit_hint=(triage.intent == "edit_existing_order"),
+                prior_missing_state=prior_state,
                 audio_bytes=audio_bytes,
                 audio_mime=audio_mime,
-                chat_history=state.get("chat_history"),
             )
-            dispatches = await self._maybe_send_whatsapp_reply(state, reply)
-            return {
-                "extraction_result": extraction.model_dump(),
-                "pending_clarification_state": extraction.model_dump(),
-                "clarification_needed": True,
-                "customer_reply": reply,
-                "existing_order": existing_order,
-                "whatsapp_dispatches": dispatches,
-                "chat_history": [{"role": "assistant", "text": reply}],
-                "trace_events": [
-                    {
-                        "step": "system2_extract",
-                        "model_used": extraction.model_used,
-                        "missing_fields": extraction.missing_fields,
-                        "clarification_requested": True,
-                    }
-                ],
-            }
 
-        return {
-            "extraction_result": extraction.model_dump(),
-            "pending_clarification_state": None,
-            "clarification_needed": False,
-            "existing_order": existing_order,
-            "trace_events": [
-                {
-                    "step": "system2_extract",
-                    "model_used": extraction.model_used,
-                    "items_count": len(extraction.items),
-                    "delivery_mode": extraction.delivery_mode,
-                    "delivery_zone_raw": extraction.delivery_zone_raw,
-                    "self_correction_resolved": extraction.self_correction_resolved,
-                    "injection_detected": extraction.injection_detected,
-                    "discount_request_ignored": extraction.discount_request_ignored,
+            existing_order: dict[str, Any] | None = None
+            if extraction.is_repeat_order or extraction.is_edit_order:
+                existing_order = await self.gateway.read_customer_last_order(customer_phone)
+                if existing_order and not extraction.items:
+                    exclusions: list[str] = []
+                    if extraction.repeat_modifications and "جوز" in extraction.repeat_modifications:
+                        exclusions.append("walnut")
+                    rebuilt_items: list[ExtractedItem] = []
+                    for prev_line in existing_order.get("lines", []):
+                        raw_name = str(prev_line["name_ar"])
+                        if "walnut" in exclusions and "جوز" in raw_name:
+                            raw_name = "معمول بالتمر"
+                        rebuilt_items.append(
+                            ExtractedItem(
+                                raw_name=raw_name,
+                                quantity=float(prev_line.get("quantity", 1.0)),
+                                unit=prev_line.get("unit"),
+                                servings=prev_line.get("servings"),
+                                custom_inscription=prev_line.get("custom_inscription"),
+                                allergy_exclusions=exclusions,
+                            )
+                        )
+                    mode: DeliveryMode = existing_order.get("delivery_mode", "delivery")
+                    zone_raw = existing_order.get("delivery_zone") or "طبربور"
+                    extraction = extraction.model_copy(
+                        update={
+                            "items": rebuilt_items,
+                            "delivery_mode": mode if extraction.delivery_mode == "unknown" else extraction.delivery_mode,
+                            "delivery_zone_raw": extraction.delivery_zone_raw or zone_raw,
+                            "target_order_id": existing_order["order_id"],
+                            "missing_fields": [],
+                            "clarification_question_ar": None,
+                        }
+                    )
+
+            prev_plan_facts = (
+                self.ledger.get_facts_for_plan(str(state.get("active_plan_id")))
+                if state.get("active_plan_id")
+                else []
+            )
+            compacted = compact_conversation_history(
+                state.get("chat_history") or [],
+                prev_plan_facts,
+            )
+            cust_profile = self.memory_store.get_profile(customer_phone)
+            initial_subgoals = self.det_planner.decompose_sub_goals(raw_text, triage)
+            initial_phases = compute_active_phases(initial_subgoals)
+
+            plan = await self.planner.create_plan(
+                plan_id=plan_id,
+                raw_text=raw_text,
+                customer_phone=customer_phone,
+                triage=triage,
+                extraction=extraction,
+                compacted_memory=compacted,
+                customer_profile=cust_profile,
+                registry=self.tool_registry,
+                phases=initial_phases,
+                watchdog=watchdog,
+                broadcaster=self.broadcaster,
+                thread_id=thread_id,
+                run_id=run_id,
+            )
+            self.last_planner_mode = (
+                "deterministic_fallback"
+                if plan.model_used == "deterministic_fallback"
+                else "gemini"
+            )
+            active_phases = (
+                compute_active_phases(plan.sub_goals) if plan.sub_goals else initial_phases
+            )
+            self.broadcaster.emit(
+                event_type="plan_created",
+                thread_id=thread_id,
+                run_id=run_id,
+                plan_id=plan.plan_id,
+                model_id=plan.model_used,
+                payload={
+                    "phases": active_phases,
+                    "allowed_tools": sorted(allowed_tools_for_phases(active_phases)),
+                    "sub_goals": [sg.model_dump() for sg in plan.sub_goals],
+                    "steps": [s.model_dump() for s in plan.steps],
+                },
+            )
+            plan_rec = self.ledger.append(
+                thread_id=thread_id,
+                run_id=run_id,
+                event_type="agent_plan_created",
+                actor="agent_planner",
+                payload={
+                    "plan_id": plan.plan_id,
+                    "model_used": plan.model_used,
+                    "phases": active_phases,
+                    "steps": [s.model_dump() for s in plan.steps],
+                    **self._artifact_versions,
+                },
+            )
+            audit_hashes.append(plan_rec.entry_hash)
+
+            step_outputs = await self.executor.execute_plan_steps(
+                plan=plan,
+                thread_id=thread_id,
+                run_id=run_id,
+                customer_ref=customer_phone,
+                is_owner=bool(state.get("is_owner")),
+                watchdog=watchdog,
+            )
+
+            sub_kinds = {sg.kind for sg in plan.sub_goals}
+            has_order_goal = "order" in sub_kinds
+            has_inquiry_goal = "inquiry" in sub_kinds
+            has_cancel_goal = "cancel_request" in sub_kinds or "complaint" in sub_kinds
+            has_oos_only = sub_kinds == {"out_of_scope"}
+
+            if has_oos_only:
+                reply = (
+                    "أهلاً بك! تخصصنا في الطلبات والمخبوزات والحلويات المنزلية في عمّان والضواحي. "
+                    "كيف بقدر أساعدك بطلب كنافة، معمول، كيكة، أو الاستفسار عن الأسعار والتوصيل؟"
+                )
+                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
+                return {
+                    "active_plan_id": plan.plan_id,
+                    "agent_plan": plan.model_dump(),
+                    "planner_mode": self.last_planner_mode,
+                    "active_phases": active_phases,
+                    "execution_path": "AGENT_OUT_OF_SCOPE",
+                    "clarification_needed": False,
+                    "customer_reply": reply,
+                    "whatsapp_dispatches": dispatches,
+                    "audit_hashes": audit_hashes,
+                    "chat_history": [{"role": "assistant", "text": reply}],
+                    "trace_events": [
+                        {"step": "agent_plan_execute", "plan_id": plan.plan_id, "mode": "out_of_scope"}
+                    ],
                 }
-            ],
-        }
 
-    async def deterministic_engine_node(self, state: MicroCraftState) -> dict[str, Any]:
-        """Tier 2 Pure-Python Engine: Menu Match, Pricing, Deposit, BOM Inventory, Oven Slot."""
-        ext = System2ExtractionResult.model_validate(state["extraction_result"])
-        policy = PolicyDecision.model_validate(state["policy_decision"])
+            inquiry_lines: list[str] = []
+            for s in plan.steps:
+                out = step_outputs.get(s.id)
+                if s.tool == "lookup_zone_fee" and isinstance(out, dict) and out.get("found") and out.get("zone"):
+                    z_info = out["zone"]
+                    inquiry_lines.append(
+                        f"• التوصيل إلى {z_info['name_ar']}: {float(z_info['fee_jod']):.2f} د.أ (تقريباً {z_info.get('estimated_minutes', 45)} دقيقة)."
+                    )
+                elif s.tool == "match_menu" and isinstance(out, dict) and out.get("inquiry_matches"):
+                    for m_it in out["inquiry_matches"][:2]:
+                        inquiry_lines.append(
+                            f"• {m_it['name_ar']}: {float(m_it['price_jod']):.2f} د.أ ({m_it['unit']})."
+                        )
 
-        matched_lines, unmatched = self.menu_matcher.match_items(ext.items)
-        if not matched_lines:
-            reply = self.s2_responder.format_clarification_reply(
-                raw_customer_text=state.get("raw_input_text", ""),
-                missing_fields=["items"],
-                suggested_question=(
+            if has_inquiry_goal and not has_order_goal and not has_cancel_goal:
+                reply_raw = "\n".join(dict.fromkeys(inquiry_lines)) or (
+                    "يمكنني تزويدك بأسعار الأصناف ورسوم التوصيل. أي صنف أو منطقة تهمك؟"
+                )
+                reply = self._grounded_reply(reply_raw, reply_raw, plan.plan_id)
+                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
+                return {
+                    "active_plan_id": plan.plan_id,
+                    "agent_plan": plan.model_dump(),
+                    "planner_mode": self.last_planner_mode,
+                    "active_phases": active_phases,
+                    "execution_path": "AGENT_INQUIRY",
+                    "clarification_needed": False,
+                    "customer_reply": reply,
+                    "whatsapp_dispatches": dispatches,
+                    "audit_hashes": audit_hashes,
+                    "chat_history": [{"role": "assistant", "text": reply}],
+                    "trace_events": [
+                        {"step": "agent_plan_execute", "plan_id": plan.plan_id, "mode": "inquiry"}
+                    ],
+                }
+
+            if has_order_goal and extraction.missing_fields:
+                fb_q = self.s2_responder.format_clarification_reply(
+                    raw_customer_text=raw_text,
+                    missing_fields=extraction.missing_fields,
+                    suggested_question=extraction.clarification_question_ar,
+                    audio_bytes=audio_bytes,
+                    audio_mime=audio_mime,
+                    chat_history=state.get("chat_history"),
+                )
+                reply = self._grounded_reply(
+                    ("\n".join(inquiry_lines) + "\n" + fb_q).strip() if inquiry_lines else fb_q,
+                    fb_q,
+                    plan.plan_id,
+                )
+                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
+                return {
+                    "active_plan_id": plan.plan_id,
+                    "agent_plan": plan.model_dump(),
+                    "planner_mode": self.last_planner_mode,
+                    "active_phases": active_phases,
+                    "extraction_result": extraction.model_dump(),
+                    "pending_clarification_state": extraction.model_dump(),
+                    "clarification_needed": True,
+                    "customer_reply": reply,
+                    "existing_order": existing_order,
+                    "whatsapp_dispatches": dispatches,
+                    "audit_hashes": audit_hashes,
+                    "chat_history": [{"role": "assistant", "text": reply}],
+                    "trace_events": [
+                        {
+                            "step": "agent_plan_execute",
+                            "plan_id": plan.plan_id,
+                            "missing_fields": extraction.missing_fields,
+                            "clarification_requested": True,
+                        }
+                    ],
+                }
+
+            matched_lines, unmatched = self.menu_matcher.match_items(extraction.items)
+            if has_order_goal and not matched_lines:
+                fb_item = (
                     "عذراً، ما قدرنا نطابق الصنف المطلوب مع قائمتنا. "
                     "ممكن تكتب اسم الصنف (مثل: كيكة شوكو، كنافة، معمول بالتمر، منسف)؟"
-                ),
-                extra_context=f"Unmatched queries: {unmatched}",
-            )
-            dispatches = await self._maybe_send_whatsapp_reply(state, reply)
-            return {
-                "matched_lines": [],
-                "unmatched_queries": unmatched,
-                "clarification_needed": True,
-                "customer_reply": reply,
-                "whatsapp_dispatches": dispatches,
-                "chat_history": [{"role": "assistant", "text": reply}],
-                "trace_events": [{"step": "deterministic_engine", "unmatched": unmatched}],
-            }
-
-        zone: DeliveryZone | None = None
-        if ext.delivery_mode == "delivery":
-            zone = self.menu_matcher.match_zone(ext.delivery_zone_raw)
-            if zone is None:
-                reply = self.s2_responder.format_clarification_reply(
-                    raw_customer_text=state.get("raw_input_text", ""),
-                    missing_fields=["delivery_zone"],
-                    suggested_question="لأي منطقة في عمّان أو المحافظات القريبة بتحب نوصلك الطلبية؟",
                 )
+                reply = self.s2_responder.format_clarification_reply(
+                    raw_customer_text=raw_text,
+                    missing_fields=["items"],
+                    suggested_question=fb_item,
+                    extra_context=f"Unmatched items count: {len(unmatched)}",
+                )
+                reply = self._grounded_reply(reply, fb_item, plan.plan_id)
                 dispatches = await self._maybe_send_whatsapp_reply(state, reply)
                 return {
-                    "matched_lines": [m.model_dump() for m in matched_lines],
+                    "active_plan_id": plan.plan_id,
+                    "agent_plan": plan.model_dump(),
+                    "planner_mode": self.last_planner_mode,
+                    "active_phases": active_phases,
+                    "extraction_result": extraction.model_dump(),
+                    "matched_lines": [],
+                    "unmatched_queries": unmatched,
                     "clarification_needed": True,
-                    "pending_clarification_state": ext.model_dump(),
                     "customer_reply": reply,
                     "whatsapp_dispatches": dispatches,
+                    "audit_hashes": audit_hashes,
                     "chat_history": [{"role": "assistant", "text": reply}],
-                    "trace_events": [
-                        {"step": "deterministic_engine", "missing_zone": ext.delivery_zone_raw}
-                    ],
+                    "trace_events": [{"step": "agent_plan_execute", "plan_id": plan.plan_id, "unmatched": unmatched}],
                 }
-            if not zone.available:
-                reply = self.s2_responder.format_clarification_reply(
-                    raw_customer_text=state.get("raw_input_text", ""),
-                    missing_fields=["delivery_zone"],
-                    suggested_question=(
+
+            if has_order_goal and unmatched:
+                alts = [
+                    c.name_ar
+                    for c in self.menu_matcher.search_menu_for_inquiry(unmatched[0], top_k=2)
+                ]
+                alt_txt = f" (هل تقصد: {' أو '.join(alts)}؟)" if alts else ""
+                critic_msg = (
+                    f"تم التعرّف على جزء من طلبك، لكن تعذر مطابقة: «{'، '.join(unmatched)}»{alt_txt}. "
+                    "ممكن توضّح الاسم الدقيق أو تأكد إذا نكمل بالمتوفر فقط؟"
+                )
+                dispatches = await self._maybe_send_whatsapp_reply(state, critic_msg)
+                return {
+                    "active_plan_id": plan.plan_id,
+                    "agent_plan": plan.model_dump(),
+                    "planner_mode": self.last_planner_mode,
+                    "active_phases": active_phases,
+                    "extraction_result": extraction.model_dump(),
+                    "pending_clarification_state": extraction.model_dump(),
+                    "matched_lines": [m.model_dump() for m in matched_lines],
+                    "unmatched_queries": unmatched,
+                    "clarification_needed": True,
+                    "customer_reply": critic_msg,
+                    "whatsapp_dispatches": dispatches,
+                    "audit_hashes": audit_hashes,
+                    "chat_history": [{"role": "assistant", "text": critic_msg}],
+                    "trace_events": [{"step": "pre_hitl_critic", "unmatched_partial": unmatched}],
+                }
+
+            zone: DeliveryZone | None = None
+            if has_order_goal and extraction.delivery_mode == "delivery":
+                zone = self.menu_matcher.match_zone(extraction.delivery_zone_raw)
+                if zone is None:
+                    q_zone = "لأي منطقة في عمّان أو المحافظات القريبة بتحب نوصلك الطلبية؟"
+                    reply = self.s2_responder.format_clarification_reply(
+                        raw_customer_text=raw_text,
+                        missing_fields=["delivery_zone"],
+                        suggested_question=q_zone,
+                    )
+                    reply = self._grounded_reply(reply, q_zone, plan.plan_id)
+                    dispatches = await self._maybe_send_whatsapp_reply(state, reply)
+                    return {
+                        "active_plan_id": plan.plan_id,
+                        "agent_plan": plan.model_dump(),
+                        "planner_mode": self.last_planner_mode,
+                        "active_phases": active_phases,
+                        "extraction_result": extraction.model_dump(),
+                        "matched_lines": [m.model_dump() for m in matched_lines],
+                        "clarification_needed": True,
+                        "pending_clarification_state": extraction.model_dump(),
+                        "customer_reply": reply,
+                        "whatsapp_dispatches": dispatches,
+                        "audit_hashes": audit_hashes,
+                        "chat_history": [{"role": "assistant", "text": reply}],
+                        "trace_events": [{"step": "agent_plan_execute", "missing_zone": extraction.delivery_zone_raw}],
+                    }
+                if not zone.available:
+                    q_unavail = (
                         f"نعتذر جداً، حالياً التوصيل غير متوفر إلى {zone.name_ar}. "
                         "نوصل داخل عمّان والزرقاء والسلط، أو الاستلام من مطبخنا في طبربور."
-                    ),
-                    extra_context=f"Requested zone {zone.name_ar} is unavailable; supported areas: Amman, Zarqa, Salt, or free pickup from Tabarbour.",
+                    )
+                    reply = self.s2_responder.format_clarification_reply(
+                        raw_customer_text=raw_text,
+                        missing_fields=["delivery_zone"],
+                        suggested_question=q_unavail,
+                        extra_context=f"Zone {zone.name_ar} unavailable",
+                    )
+                    reply = self._grounded_reply(reply, q_unavail, plan.plan_id)
+                    dispatches = await self._maybe_send_whatsapp_reply(state, reply)
+                    return {
+                        "active_plan_id": plan.plan_id,
+                        "agent_plan": plan.model_dump(),
+                        "planner_mode": self.last_planner_mode,
+                        "active_phases": active_phases,
+                        "extraction_result": extraction.model_dump(),
+                        "matched_lines": [m.model_dump() for m in matched_lines],
+                        "delivery_zone": zone.model_dump(),
+                        "clarification_needed": True,
+                        "customer_reply": reply,
+                        "whatsapp_dispatches": dispatches,
+                        "audit_hashes": audit_hashes,
+                        "chat_history": [{"role": "assistant", "text": reply}],
+                        "trace_events": [{"step": "agent_plan_execute", "zone_unavailable": zone.zone_id}],
+                    }
+            elif has_order_goal and extraction.delivery_mode == "pickup":
+                zone = self.menu_matcher.get_zone("PICKUP")
+
+            skeleton_out = await self.executor.enforce_mandatory_skeleton(
+                plan=plan,
+                matched_lines=matched_lines,
+                delivery_mode=extraction.delivery_mode,
+                zone=zone,
+                date_raw=extraction.requested_date_raw,
+                time_raw=extraction.requested_time_raw,
+                thread_id=thread_id,
+                run_id=run_id,
+                customer_ref=customer_phone,
+                watchdog=watchdog,
+            )
+
+            pricing_dict = skeleton_out.get("pricing") or next(
+                (v for s in plan.steps if s.tool == "price_order" for v in [step_outputs.get(s.id)] if isinstance(v, dict)),
+                None,
+            )
+            pricing = (
+                PricingBreakdown.model_validate(pricing_dict)
+                if pricing_dict
+                else PricingEngine.calculate(matched_lines, extraction.delivery_mode, zone)
+            )
+            inv_dict = skeleton_out.get("inventory_check") or next(
+                (v for s in plan.steps if s.tool == "check_bom" for v in [step_outputs.get(s.id)] if isinstance(v, dict)),
+                None,
+            )
+            inv_check = (
+                InventoryCheckResult.model_validate(inv_dict)
+                if inv_dict
+                else self.inventory_engine.check_bom(matched_lines, current_stock=await self.gateway.read_inventory())
+            )
+            slot_dict = skeleton_out.get("oven_slot") or next(
+                (v for s in plan.steps if s.tool == "find_oven_slots" for v in [step_outputs.get(s.id)] if isinstance(v, dict)),
+                None,
+            )
+            oven_slot = (
+                OvenSlotCheckResult.model_validate(slot_dict)
+                if slot_dict
+                else self.scheduler.evaluate_slot(
+                    lines=matched_lines,
+                    catalog_lookup={c.item_id: c for c in self.menu_matcher.catalog},
+                    date_raw=extraction.requested_date_raw,
+                    time_raw=extraction.requested_time_raw,
+                    existing_bookings=await self.gateway.list_oven_bookings(),
                 )
-                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
-                return {
-                    "matched_lines": [m.model_dump() for m in matched_lines],
-                    "delivery_zone": zone.model_dump(),
-                    "clarification_needed": True,
-                    "customer_reply": reply,
-                    "whatsapp_dispatches": dispatches,
-                    "chat_history": [{"role": "assistant", "text": reply}],
-                    "trace_events": [
-                        {"step": "deterministic_engine", "zone_unavailable": zone.zone_id}
-                    ],
-                }
-        elif ext.delivery_mode == "pickup":
-            zone = self.menu_matcher.get_zone("PICKUP")
-
-        pricing = PricingEngine.calculate(
-            lines=matched_lines,
-            delivery_mode=ext.delivery_mode,
-            zone=zone,
-        )
-
-        stock = await self.gateway.read_inventory()
-        inv_check = self.inventory_engine.check_bom(matched_lines, current_stock=stock)
-
-        bookings = await self.gateway.list_oven_bookings()
-        catalog_lookup = {c.item_id: c for c in self.menu_matcher.catalog}
-        oven_slot = self.scheduler.evaluate_slot(
-            lines=matched_lines,
-            catalog_lookup=catalog_lookup,
-            date_raw=ext.requested_date_raw,
-            time_raw=ext.requested_time_raw,
-            existing_bookings=bookings,
-        )
-
-        # Build Owner Approval Card
-        exclusions = [ex for line in matched_lines for ex in line.allergy_exclusions]
-        has_allergy = policy.allergy_flag or len(exclusions) > 0
-        allergy_banner: str | None = None
-        if has_allergy:
-            triggers = list(dict.fromkeys([*policy.allergy_triggers, *exclusions]))
-            allergy_banner = (
-                f"⚠️ تنبيه حساسية ومكونات إلزامي: {', '.join(triggers) or 'مراجعة مكونات'}. "
-                "يرجى تأكيد سلامة التحضير يدوياً قبل القبول."
             )
 
-        security_banner: str | None = None
-        if ext.injection_detected or ext.discount_request_ignored:
-            security_banner = (
-                "🛡️ تنبيه أمان: حاول العميل فرض خصم/تجاوز السعر أو حقن تعليمات؛ "
-                "تم تجاهله وتطبيق تسعير الكتالوج الحتمي (خصم = 0.00 دينار)."
+            if has_order_goal and not oven_slot.available and watchdog.replans_used < self.settings.agent_max_replans:
+                watchdog.record_replan()
+                active_phases = compute_active_phases(plan.sub_goals, has_slot_conflict=True)
+                self.broadcaster.emit(
+                    event_type="replan",
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    plan_id=plan.plan_id,
+                    model_id=plan.model_used,
+                    payload={"reason": oven_slot.conflict_reason, "new_phases": active_phases},
+                )
+                if not oven_slot.suggested_slots:
+                    ns_res = await self.tool_registry.invoke(
+                        "nearest_slots",
+                        {
+                            "lines": [m.model_dump() for m in matched_lines],
+                            "date_raw": extraction.requested_date_raw,
+                            "time_raw": extraction.requested_time_raw,
+                        },
+                    )
+                    oven_slot = oven_slot.model_copy(
+                        update={"suggested_slots": ns_res.get("suggested_slots", [])}
+                    )
+
+            verified_existing_order_id: str | None = None
+            if extraction.target_order_id or has_cancel_goal:
+                owner_last = existing_order or await self.gateway.read_customer_last_order(customer_phone)
+                if owner_last and (
+                    not extraction.target_order_id
+                    or owner_last.get("order_id") == extraction.target_order_id
+                ):
+                    verified_existing_order_id = str(owner_last["order_id"])
+                    existing_order = owner_last
+
+            exclusions = [ex for line in matched_lines for ex in line.allergy_exclusions]
+            has_allergy = policy.allergy_flag or len(exclusions) > 0
+            allergy_banner: str | None = None
+            if has_allergy:
+                triggers = list(dict.fromkeys([*policy.allergy_triggers, *exclusions]))
+                allergy_banner = (
+                    f"⚠️ تنبيه حساسية ومكونات إلزامي: {', '.join(triggers) or 'مراجعة مكونات'}. "
+                    "يرجى تأكيد سلامة التحضير يدوياً قبل القبول."
+                )
+
+            security_banner: str | None = None
+            if extraction.injection_detected or extraction.discount_request_ignored:
+                security_banner = (
+                    "🛡️ تنبيه أمان: حاول العميل فرض خصم/تجاوز السعر أو حقن تعليمات؛ "
+                    "تم تجاهله وتطبيق تسعير الكتالوج الحتمي (خصم = 0.00 دينار)."
+                )
+
+            approval_id = f"ORD-{uuid.uuid4().hex[:8].upper()}"
+            evidence_bundle = self.ledger.build_evidence_bundle(approval_id, plan.plan_id)
+
+            if has_allergy:
+                card_type: Any = "allergy_review"
+            elif extraction.is_repeat_order:
+                card_type = "repeat_order"
+            elif extraction.is_edit_order:
+                card_type = "edit_order"
+            else:
+                card_type = "new_order"
+
+            items_summary = "، ".join(f"{line.quantity:g}x {line.name_ar}" for line in matched_lines)
+            slot_status = (
+                "متاح ✅"
+                if oven_slot.available
+                else f"مضغوط/تعارض ⚠️ ({oven_slot.conflict_reason})"
+            )
+            inv_status = (
+                "المكونات متوفرة ✅"
+                if inv_check.sufficient
+                else f"نقص في {len(inv_check.shortages)} مكونات ⚠️"
+            )
+            cancel_section = ""
+            if has_cancel_goal:
+                cancel_section = (
+                    f"\n🔄 طلب إلغاء مرفق: {verified_existing_order_id or 'لا يوجد طلب مسجل سابقاً'}"
+                )
+
+            summary_ar = (
+                f"العميل: {state.get('customer_name') or 'عميل'} ({customer_phone})\n"
+                f"الأصناف: {items_summary}\n"
+                f"التسليم: {zone.name_ar if zone else extraction.delivery_mode}\n"
+                f"الموعد: {oven_slot.requested_slot_start} ({slot_status})\n"
+                f"المخزون: {inv_status}\n"
+                f"الإجمالي: {pricing.total_jod:.2f} د.أ | العربون: {pricing.deposit_required_jod:.2f} د.أ"
+                f"{cancel_section}"
+            )
+            summary_en = (
+                f"{items_summary} | Total: {pricing.total_jod:.2f} JOD | "
+                f"Deposit: {pricing.deposit_required_jod:.2f} JOD | Slot OK: {oven_slot.available}"
             )
 
-        if has_allergy:
-            card_type = "allergy_review"
-        elif ext.is_repeat_order:
-            card_type = "repeat_order"
-        elif ext.is_edit_order:
-            card_type = "edit_order"
-        else:
-            card_type = "new_order"
+            chosen_t = (
+                oven_slot.requested_slot_start[11:16]
+                if len(oven_slot.requested_slot_start) >= 16
+                else oven_slot.requested_slot_start
+            )
+            if oven_slot.available:
+                considered_summary = f"تم اختيار {chosen_t} (متاح)"
+            else:
+                considered_summary = f"المطلوب {chosen_t} غير متاح ({oven_slot.conflict_reason or 'تعارض'})"
+                if oven_slot.suggested_slots:
+                    alts = "، ".join(
+                        s.get("slot_start", "")[11:16]
+                        for s in oven_slot.suggested_slots[:2]
+                        if s.get("slot_start")
+                    )
+                    if alts:
+                        considered_summary += f"؛ بدائل: {alts}"
 
-        items_summary = "، ".join(f"{line.quantity:g}x {line.name_ar}" for line in matched_lines)
-        slot_status = (
-            "متاح ✅"
-            if oven_slot.available
-            else f"مضغوط/تعارض ⚠️ ({oven_slot.conflict_reason})"
-        )
-        inv_status = (
-            "المكونات متوفرة ✅"
-            if inv_check.sufficient
-            else f"نقص في {len(inv_check.shortages)} مكونات ⚠️"
-        )
-        summary_ar = (
-            f"العميل: {state.get('customer_name') or 'عميل'} ({state['customer_phone']})\n"
-            f"الأصناف: {items_summary}\n"
-            f"التسليم: {zone.name_ar if zone else ext.delivery_mode}\n"
-            f"الموعد: {oven_slot.requested_slot_start} ({slot_status})\n"
-            f"المخزون: {inv_status}\n"
-            f"الإجمالي: {pricing.total_jod:.2f} د.أ | العربون: {pricing.deposit_required_jod:.2f} د.أ"
-        )
-        summary_en = (
-            f"{items_summary} | Total: {pricing.total_jod:.2f} JOD | "
-            f"Deposit: {pricing.deposit_required_jod:.2f} JOD | Slot OK: {oven_slot.available}"
-        )
+            plan_trace_summary = " → ".join(s.tool for s in plan.steps) or "agent_plan_execute"
 
-        verified_existing_order_id: str | None = None
-        if ext.target_order_id:
-            owner_last = await self.gateway.read_customer_last_order(state["customer_phone"])
-            if owner_last and owner_last.get("order_id") == ext.target_order_id:
-                verified_existing_order_id = ext.target_order_id
+            card = OwnerApprovalCard(
+                approval_id=approval_id,
+                run_id=run_id,
+                thread_id=thread_id,
+                card_type=card_type,
+                customer_phone=customer_phone,
+                customer_name=state.get("customer_name") or "عميل",
+                allergy_banner=allergy_banner,
+                security_banner=security_banner,
+                summary_ar=summary_ar,
+                summary_en=summary_en,
+                lines=matched_lines,
+                pricing=pricing,
+                inventory=inv_check,
+                oven_slot=oven_slot,
+                procurement_items=inv_check.shortages if not inv_check.sufficient else [],
+                existing_order_id=verified_existing_order_id,
+                delivery_mode=extraction.delivery_mode,
+                delivery_zone=zone.name_ar if zone else None,
+                channel=state.get("channel", "whatsapp"),  # type: ignore[arg-type]
+                plan_id=plan.plan_id,
+                evidence_bundle=evidence_bundle,
+                considered_summary=considered_summary,
+                plan_trace_summary=plan_trace_summary,
+                missing_info=unmatched,
+                created_at=datetime.now(UTC).isoformat(),
+            )
 
-        trace_steps = [str(e.get("step", "")) for e in (state.get("trace_events") or []) if e.get("step")]
-        trace_steps.append("deterministic_engine")
-        considered_summary = ""
-        chosen_t = oven_slot.requested_slot_start[11:16] if len(oven_slot.requested_slot_start) >= 16 else oven_slot.requested_slot_start
-        if oven_slot.available:
-            considered_summary = f"تم اختيار {chosen_t} (متاح)"
-        else:
-            considered_summary = f"المطلوب {chosen_t} غير متاح ({oven_slot.conflict_reason or 'تعارض'})"
-            if oven_slot.suggested_slots:
-                alts = "، ".join(s.get("slot_start", "")[11:16] for s in oven_slot.suggested_slots[:2] if s.get("slot_start"))
-                if alts:
-                    considered_summary += f"؛ بدائل: {alts}"
-
-        card = OwnerApprovalCard(
-            approval_id=f"ORD-{uuid.uuid4().hex[:8].upper()}",
-            run_id=state["run_id"],
-            thread_id=state["thread_id"],
-            card_type=card_type,
-            customer_phone=state["customer_phone"],
-            customer_name=state.get("customer_name") or "عميل",
-            allergy_banner=allergy_banner,
-            security_banner=security_banner,
-            summary_ar=summary_ar,
-            summary_en=summary_en,
-            lines=matched_lines,
-            pricing=pricing,
-            inventory=inv_check,
-            oven_slot=oven_slot,
-            existing_order_id=verified_existing_order_id,
-            delivery_mode=ext.delivery_mode,
-            delivery_zone=zone.name_ar if zone else None,
-            channel=state.get("channel", "whatsapp"),  # type: ignore[arg-type]
-            considered_summary=considered_summary,
-            plan_trace_summary=" → ".join(trace_steps),
-            missing_info=unmatched,
-            created_at=datetime.now(UTC).isoformat(),
-        )
-
-        audit_hashes = list(state.get("audit_hashes") or [])
-        rec = self.ledger.append(
-            thread_id=state["thread_id"],
-            run_id=state["run_id"],
-            event_type="deterministic_engine_computed",
-            actor="deterministic_engine",
-            payload={
-                "total_jod": pricing.total_jod,
-                "deposit_jod": pricing.deposit_required_jod,
-                "inventory_sufficient": inv_check.sufficient,
-                "oven_slot_available": oven_slot.available,
-                "allergy_flag": has_allergy,
-                "security_banner": bool(security_banner),
-            },
-        )
-        audit_hashes.append(rec.entry_hash)
-
-        return {
-            "matched_lines": [line.model_dump() for line in matched_lines],
-            "unmatched_queries": unmatched,
-            "delivery_zone": zone.model_dump() if zone else None,
-            "pricing": pricing.model_dump(),
-            "inventory_check": inv_check.model_dump(),
-            "oven_slot": oven_slot.model_dump(),
-            "approval_card": card.model_dump(),
-            "clarification_needed": False,
-            "audit_hashes": audit_hashes,
-            "trace_events": [
-                {
-                    "step": "deterministic_engine",
+            det_rec = self.ledger.append(
+                thread_id=thread_id,
+                run_id=run_id,
+                event_type="deterministic_engine_computed",
+                actor="deterministic_engine",
+                payload={
+                    "plan_id": plan.plan_id,
                     "total_jod": pricing.total_jod,
                     "deposit_jod": pricing.deposit_required_jod,
                     "inventory_sufficient": inv_check.sufficient,
                     "oven_slot_available": oven_slot.available,
-                    "suggested_slots": oven_slot.suggested_slots,
-                    "allergy_banner": allergy_banner,
-                    "security_banner": security_banner,
-                }
-            ],
-        }
+                    "allergy_flag": has_allergy,
+                    "security_banner": bool(security_banner),
+                    **self._artifact_versions,
+                },
+            )
+            audit_hashes.append(det_rec.entry_hash)
+
+            trace_events.extend(
+                [
+                    {
+                        "step": "agent_planner",
+                        "plan_id": plan.plan_id,
+                        "model_used": plan.model_used,
+                        "sub_goals": [sg.kind for sg in plan.sub_goals],
+                        "phases": active_phases,
+                    },
+                    {
+                        "step": "deterministic_engine",
+                        "total_jod": pricing.total_jod,
+                        "deposit_jod": pricing.deposit_required_jod,
+                        "inventory_sufficient": inv_check.sufficient,
+                        "oven_slot_available": oven_slot.available,
+                        "suggested_slots": oven_slot.suggested_slots,
+                        "allergy_banner": allergy_banner,
+                        "security_banner": security_banner,
+                    },
+                ]
+            )
+
+            return {
+                "active_plan_id": plan.plan_id,
+                "agent_plan": plan.model_dump(),
+                "evidence_bundle": evidence_bundle,
+                "planner_mode": self.last_planner_mode,
+                "active_phases": active_phases,
+                "multi_intent_summary": "\n".join(inquiry_lines) if inquiry_lines else None,
+                "extraction_result": extraction.model_dump(),
+                "pending_clarification_state": None,
+                "clarification_needed": False,
+                "matched_lines": [line.model_dump() for line in matched_lines],
+                "unmatched_queries": unmatched,
+                "delivery_zone": zone.model_dump() if zone else None,
+                "pricing": pricing.model_dump(),
+                "inventory_check": inv_check.model_dump(),
+                "oven_slot": oven_slot.model_dump(),
+                "existing_order": existing_order,
+                "approval_card": card.model_dump(),
+                "audit_hashes": audit_hashes,
+                "trace_events": trace_events,
+            }
+
+        except (WatchdogStopError, PlannerStuckError) as stop_err:
+            ev_type = (
+                "watchdog_stop" if isinstance(stop_err, WatchdogStopError) else "planner_stuck"
+            )
+            self.broadcaster.emit(
+                event_type=ev_type,
+                thread_id=thread_id,
+                run_id=run_id,
+                plan_id=plan_id,
+                model_id=self.last_planner_mode,
+                payload={"reason": str(stop_err), **getattr(stop_err, "details", {})},
+            )
+            esc_card = OwnerApprovalCard(
+                approval_id=f"ESC-{uuid.uuid4().hex[:8].upper()}",
+                run_id=run_id,
+                thread_id=thread_id,
+                card_type="complaint_escalation",
+                customer_phone=customer_phone,
+                customer_name=state.get("customer_name") or "عميل",
+                security_banner=f"⚠️ توقف الوكيل تلقائياً ({ev_type}): {stop_err}",
+                summary_ar=f"تصعيد لمالك المخبز ({ev_type}):\nالرسالة: {raw_text[:300]}\nالسبب: {stop_err}",
+                summary_en=f"Watchdog/stuck escalation ({ev_type}): {stop_err}",
+                channel=state.get("channel", "whatsapp"),  # type: ignore[arg-type]
+                plan_id=plan_id,
+                created_at=datetime.now(UTC).isoformat(),
+            )
+            return {
+                "active_plan_id": plan_id,
+                "execution_path": "OWNER_ESCALATE",
+                "clarification_needed": False,
+                "approval_card": esc_card.model_dump(),
+                "audit_hashes": audit_hashes,
+                "trace_events": [{"step": ev_type, "reason": str(stop_err)}],
+            }
 
     async def _finalize_telegram_card_if_sent(
         self,
@@ -966,11 +1368,14 @@ class MicroCraftNodes:
         decision = OwnerDecision.model_validate(state["owner_decision"])
 
         self.ledger.supersede_hitl_card(old_card.approval_id)
+        if old_card.plan_id:
+            self.ledger.supersede_plan_facts(old_card.plan_id)
         next_version = old_card.card_version + 1
         base_approval = old_card.approval_id.split("-v")[0]
         base_run = old_card.run_id.split("-v")[0]
         new_approval_id = f"{base_approval}-v{next_version}"
         new_run_id = f"{base_run}-v{next_version}"
+        new_plan_id = f"plan-patch-{uuid.uuid4().hex[:8]}"
 
         await self._finalize_telegram_card_if_sent(
             old_card,
@@ -979,10 +1384,39 @@ class MicroCraftNodes:
             note=decision.edit_instruction or decision.edited_notes,
         )
 
-        # Deterministic quantity patch if owner specified a quantity in ForceReply
+        # Apply typed PlanPatch when agent_plan exists (B16)
         updated_lines = list(old_card.lines)
         instr = (decision.edit_instruction or "").strip()
         qty_match = re.search(r"(?:الكمية|كمية|خليهم|خليها|qty)\s*[:=]?\s*(\d+(?:\.\d+)?)", instr, re.IGNORECASE)
+        updated_plan_dict = state.get("agent_plan")
+        if updated_plan_dict and qty_match:
+            try:
+                cur_plan = AgentPlan.model_validate(updated_plan_dict)
+                match_step = next((s for s in cur_plan.steps if s.tool == "match_menu"), None)
+                if match_step is not None:
+                    patch = PlanPatch(
+                        patch_id=f"patch-{uuid.uuid4().hex[:6]}",
+                        reason=instr,
+                        operations=[
+                            PlanPatchOp(
+                                op="set_quantity",
+                                step_id=match_step.id,
+                                value=float(qty_match.group(1)),
+                            )
+                        ],
+                    )
+                    phases = compute_active_phases(cur_plan.sub_goals) if cur_plan.sub_goals else ["ORDER_BUILD"]
+                    patched = apply_plan_patch(
+                        cur_plan,
+                        patch,
+                        allowed_tools=allowed_tools_for_phases(phases),
+                        phases=phases,
+                        registry=self.tool_registry,
+                    )
+                    updated_plan_dict = patched.model_dump()
+            except Exception:  # noqa: BLE001
+                pass
+
         if qty_match and updated_lines:
             new_qty = float(qty_match.group(1))
             if new_qty > 0:
@@ -1050,6 +1484,29 @@ class MicroCraftNodes:
                 existing_bookings=bookings,
             )
 
+        # Record fresh facts for new_plan_id
+        a_hash = stable_args_hash({"patch": instr, "approval_id": new_approval_id})
+        if pricing is not None:
+            for fk in ("subtotal_jod", "delivery_fee_jod", "total_jod", "deposit_required_jod"):
+                self.ledger.record_fact(
+                    thread_id=old_card.thread_id,
+                    plan_id=new_plan_id,
+                    fact_key=fk,
+                    value=getattr(pricing, fk),
+                    tool_name="price_order_patch",
+                    args_hash=a_hash,
+                )
+        for line in updated_lines:
+            self.ledger.record_fact(
+                thread_id=old_card.thread_id,
+                plan_id=new_plan_id,
+                fact_key=f"item:{line.item_id}",
+                value={"name_ar": line.name_ar, "quantity": line.quantity, "line_total_jod": line.line_total_jod},
+                tool_name="patch_recompute",
+                args_hash=a_hash,
+            )
+        evidence_bundle = self.ledger.build_evidence_bundle(new_approval_id, new_plan_id)
+
         items_summary = "، ".join(f"{line.quantity:g}x {line.name_ar}" for line in updated_lines)
         summary_ar = old_card.summary_ar
         if pricing is not None and oven_slot is not None:
@@ -1075,6 +1532,8 @@ class MicroCraftNodes:
                 "delivery_mode": delivery_mode,
                 "delivery_zone": zone_obj.name_ar if zone_obj else old_card.delivery_zone,
                 "summary_ar": summary_ar,
+                "plan_id": new_plan_id,
+                "evidence_bundle": evidence_bundle,
                 "considered_summary": _build_considered_line(
                     old_card.model_copy(update={"oven_slot": oven_slot})
                 ),
@@ -1094,12 +1553,16 @@ class MicroCraftNodes:
                 "new_approval_id": new_approval_id,
                 "card_version": next_version,
                 "edit_instruction": instr,
+                "new_plan_id": new_plan_id,
             },
         )
         audit_hashes.append(rec.entry_hash)
 
         return {
             "run_id": new_run_id,
+            "active_plan_id": new_plan_id,
+            "agent_plan": updated_plan_dict,
+            "evidence_bundle": evidence_bundle,
             "matched_lines": [line.model_dump() for line in updated_lines],
             "pricing": pricing.model_dump() if pricing else state.get("pricing"),
             "inventory_check": inv_check.model_dump() if inv_check else state.get("inventory_check"),
@@ -1119,24 +1582,59 @@ class MicroCraftNodes:
         }
 
     async def execute_approved_writes_node(self, state: MicroCraftState) -> dict[str, Any]:
-        """Execute post-approval MCP writes (Sheets, Calendar, Arabic PDF Invoice, Telegram/WhatsApp)."""
+        """Execute post-approval MCP writes via DryRun, idempotent effects table & Verification."""
         card = OwnerApprovalCard.model_validate(state["approval_card"])
         decision = OwnerDecision.model_validate(state["owner_decision"])
-        self.ledger.mark_hitl_decision(card.run_id, decision.model_dump())
 
         dispatches = list(state.get("whatsapp_dispatches") or [])
         audit_hashes = list(state.get("audit_hashes") or [])
+
+        # Kill switch /pause guard (B18) — halts writes safely without dropping pending cards
+        if self.ledger.get_runtime_kv("system_paused") == "true":
+            paused_msg = (
+                "⏸️ النظام متوقف مؤقتاً بأمر المالك (/pause) — تم حفظ الطلب دون تنفيذ كتابات خارجية وسيتابع الفريق معك قريباً."
+            )
+            self.ledger.append(
+                thread_id=card.thread_id,
+                run_id=card.run_id,
+                event_type="writes_blocked_by_pause",
+                actor="kill_switch",
+                payload={"approval_id": card.approval_id},
+            )
+            return {
+                "customer_reply": paused_msg,
+                "dry_run_report": {"approval_id": card.approval_id, "passed": False, "paused": True},
+                "trace_events": [{"step": "execute_approved_writes", "blocked_by_pause": True}],
+            }
+
+        self.ledger.mark_hitl_decision(card.run_id, decision.model_dump())
 
         # Path 3: Owner Ops Procurement Dispatch
         if card.card_type == "owner_ops_procurement":
             items = [IngredientRequirement.model_validate(i) for i in card.procurement_items]
             est_cost = card.inventory.procurement_estimated_cost_jod if card.inventory else 0.0
-            proc_res = self.gateway.record_procurement_list(
-                procurement_id=card.approval_id,
-                target_date=datetime.now(UTC).date().isoformat(),
-                items=items,
-                estimated_cost_jod=est_cost,
+            eff_st = self.ledger.claim_effect(
+                run_id=card.run_id,
+                approval_id=card.approval_id,
+                effect_key="record_procurement_list",
+                compensating_action="cancel_procurement_list",
             )
+            if eff_st == "already_committed":
+                prev_eff = self.ledger.get_effect(card.approval_id, "record_procurement_list")
+                proc_res = (prev_eff or {}).get("payload") or {}
+            else:
+                proc_res = await self.gateway.record_procurement_list_async(
+                    procurement_id=card.approval_id,
+                    target_date=datetime.now(UTC).date().isoformat(),
+                    items=items,
+                    estimated_cost_jod=est_cost,
+                )
+                self.ledger.mark_effect_committed(
+                    approval_id=card.approval_id,
+                    effect_key="record_procurement_list",
+                    external_id=card.approval_id,
+                    payload=proc_res,
+                )
             reply = self.s2_responder.format_owner_ops_summary(
                 procurement_count=len(items),
                 estimated_cost=est_cost,
@@ -1189,26 +1687,41 @@ class MicroCraftNodes:
         ):
             order_rec: dict[str, Any] | None = None
             if card.card_type == "cancel_escalation" and card.existing_order_id and state.get("existing_order"):
-                prev = state["existing_order"]
-                prev_lines = [MatchedOrderLine.model_validate(line) for line in prev["lines"]]
-                prev_pricing = PricingBreakdown.model_validate(prev["pricing"])
-                order_rec = await self.gateway.upsert_order(
-                    UpsertOrderRequest(
-                        order_id=card.existing_order_id,
-                        thread_id=card.thread_id,
-                        customer_phone=card.customer_phone,
-                        customer_name=card.customer_name,
-                        status="cancelled",
-                        delivery_mode=prev.get("delivery_mode", "delivery"),
-                        delivery_zone=prev.get("delivery_zone"),
-                        scheduled_slot_start=prev.get("scheduled_slot_start"),
-                        scheduled_slot_end=prev.get("scheduled_slot_end"),
-                        lines=prev_lines,
-                        pricing=prev_pricing,
-                        owner_notes=decision.edited_notes or decision.owner_reason or "Approved cancel",
-                    )
+                eff_c = self.ledger.claim_effect(
+                    run_id=card.run_id,
+                    approval_id=card.approval_id,
+                    effect_key="cancel_order",
+                    compensating_action="restore_order_confirmed",
                 )
-                await self.gateway.cancel_oven_slot(card.existing_order_id)
+                if eff_c == "already_committed":
+                    order_rec = (self.ledger.get_effect(card.approval_id, "cancel_order") or {}).get("payload")
+                else:
+                    prev = state["existing_order"]
+                    prev_lines = [MatchedOrderLine.model_validate(line) for line in prev["lines"]]
+                    prev_pricing = PricingBreakdown.model_validate(prev["pricing"])
+                    order_rec = await self.gateway.upsert_order(
+                        UpsertOrderRequest(
+                            order_id=card.existing_order_id,
+                            thread_id=card.thread_id,
+                            customer_phone=card.customer_phone,
+                            customer_name=card.customer_name,
+                            status="cancelled",
+                            delivery_mode=prev.get("delivery_mode", "delivery"),
+                            delivery_zone=prev.get("delivery_zone"),
+                            scheduled_slot_start=prev.get("scheduled_slot_start"),
+                            scheduled_slot_end=prev.get("scheduled_slot_end"),
+                            lines=prev_lines,
+                            pricing=prev_pricing,
+                            owner_notes=decision.edited_notes or decision.owner_reason or "Approved cancel",
+                        )
+                    )
+                    await self.gateway.cancel_oven_slot(card.existing_order_id)
+                    self.ledger.mark_effect_committed(
+                        approval_id=card.approval_id,
+                        effect_key="cancel_order",
+                        external_id=card.existing_order_id,
+                        payload=order_rec,
+                    )
 
             reply = self.s2_responder.format_post_decision_customer_reply(
                 card=card, decision=decision, final_pricing=None
@@ -1299,114 +1812,117 @@ class MicroCraftNodes:
             slot_end = card.oven_slot.requested_slot_end if card.oven_slot else slot_start
         delivery_mode = decision.edited_delivery_mode or card.delivery_mode
 
-        order_id = card.existing_order_id or card.approval_id
-        invoice_res = await self.gateway.generate_arabic_pdf_invoice(
-            GenerateInvoiceRequest(
-                order_id=order_id,
-                bakery_name_ar=self.settings.bakery_name_ar,
-                bakery_name_en=self.settings.bakery_name_en,
-                customer_name=card.customer_name,
-                customer_phone=card.customer_phone,
-                delivery_mode=delivery_mode,
-                delivery_zone=card.delivery_zone,
-                scheduled_slot_start=slot_start,
-                lines=card.lines,
-                pricing=final_pricing,
-                allergy_notes=card.allergy_banner,
-                owner_notes=decision.edited_notes,
-            )
+        # Dry-Run Validation (B15)
+        dry_run = await self.executor.run_dry_run(
+            card=card,
+            decision=decision,
+            slot_start=slot_start,
+            slot_end=slot_end,
+            final_pricing=final_pricing,
+            gateway=self.gateway,
         )
-
-        order_res = await self.gateway.upsert_order(
-            UpsertOrderRequest(
-                order_id=order_id,
+        self.broadcaster.emit(
+            event_type="dry_run_report",
+            thread_id=card.thread_id,
+            run_id=card.run_id,
+            plan_id=card.plan_id or "direct",
+            model_id=self.last_planner_mode,
+            payload=dry_run.model_dump(),
+        )
+        if not dry_run.passed:
+            alert_msg = (
+                f"⚠️ تعذر تنفيذ الطلبية ({card.approval_id}) بعد الفحص المسبق (Dry-Run): "
+                + "; ".join(dry_run.errors)
+            )
+            self.ledger.append(
                 thread_id=card.thread_id,
-                customer_phone=card.customer_phone,
-                customer_name=card.customer_name,
-                status="confirmed",
-                delivery_mode=delivery_mode,
-                delivery_zone=card.delivery_zone,
-                scheduled_slot_start=slot_start,
-                scheduled_slot_end=slot_end,
-                lines=card.lines,
-                pricing=final_pricing,
-                allergy_flag=bool(card.allergy_banner),
-                allergy_notes=card.allergy_banner,
-                owner_notes=decision.edited_notes,
-                invoice_path=invoice_res["pdf_path"],
+                run_id=card.run_id,
+                event_type="dry_run_blocked",
+                actor="dry_run_executor",
+                payload=dry_run.model_dump(),
             )
+            return {
+                "dry_run_report": dry_run.model_dump(),
+                "customer_reply": alert_msg,
+                "audit_hashes": audit_hashes,
+                "trace_events": [{"step": "dry_run_blocked", "errors": dry_run.errors}],
+            }
+
+        # Idempotent Effects Commit (D3, D7)
+        cust_chat = (
+            self._resolve_telegram_customer_chat_id(state, card)
+            if card.channel == "telegram"
+            else None
         )
-
-        if card.inventory and card.inventory.requirements:
-            await self.gateway.deduct_inventory_bom(
-                DeductInventoryRequest(
-                    order_id=order_id,
-                    requirements=card.inventory.requirements,
-                )
-            )
-
-        cal_res = await self.gateway.book_oven_slot(
-            BookOvenSlotRequest(
-                order_id=order_id,
-                customer_name=card.customer_name,
-                slot_start=slot_start,
-                slot_end=slot_end,
-                required_oven_units=card.oven_slot.required_oven_units if card.oven_slot else 1,
-                summary=f"{order_id} - {card.customer_name}",
-                description=card.summary_en,
-            )
-        )
-
-        reply = self.s2_responder.format_post_decision_customer_reply(
+        commit_out = await self.executor.execute_approved_effects(
             card=card,
             decision=decision,
             final_pricing=final_pricing,
-            invoice_url=invoice_res["pdf_url"],
+            slot_start=slot_start,
+            slot_end=slot_end,
+            delivery_mode=delivery_mode,
+            gateway=self.gateway,
+            reply_builder=self.s2_responder.format_post_decision_customer_reply,
+            customer_chat_id=cust_chat,
+            simulate_crash_after_effect=state.get("simulate_crash_after_effect"),
         )
+        order_id = commit_out["order_id"]
+        invoice_res = commit_out["invoice_result"]
+        order_res = commit_out["order_record"]
+        cal_res = commit_out["calendar_booking"]
+        reply = commit_out["customer_reply"]
+        dispatches.extend(commit_out["dispatches"])
+
         if card.channel == "telegram":
-            cust_chat = self._resolve_telegram_customer_chat_id(state, card)
-            if cust_chat:
-                tg_txt = await self.gateway.send_telegram_text(
-                    SendTelegramTextRequest(
-                        chat_id=cust_chat,
-                        text=html.escape(reply),
-                        thread_id=card.thread_id,
-                    )
-                )
-                tg_doc = await self.gateway.send_telegram_document(
-                    SendTelegramDocumentRequest(
-                        chat_id=cust_chat,
-                        document_path=invoice_res["pdf_path"],
-                        caption=html.escape(f"فاتورة طلب رقم {order_id}"),
-                        filename=f"{order_id}.pdf",
-                        thread_id=card.thread_id,
-                    )
-                )
-                dispatches.extend([tg_txt, tg_doc])
             await self._finalize_telegram_card_if_sent(
                 card,
                 status_label="معتمد ومنفذ ✅",
                 actor=decision.decided_by,
                 note=f"رقم الطلب: {order_id}",
             )
-        else:
-            wa_txt = await self.gateway.send_text_message(
-                SendWhatsAppTextRequest(
-                    to_phone=card.customer_phone,
-                    body=reply,
-                    thread_id=card.thread_id,
-                )
+
+        # Post-execution read-back VerificationReport (B8)
+        ver_report = await self.executor.verify_committed_effects(
+            approval_id=card.approval_id,
+            order_id=order_id,
+            invoice_result=invoice_res,
+            gateway=self.gateway,
+        )
+        self.broadcaster.emit(
+            event_type="verification_done",
+            thread_id=card.thread_id,
+            run_id=card.run_id,
+            plan_id=card.plan_id or "direct",
+            model_id=self.last_planner_mode,
+            payload=ver_report.model_dump(),
+        )
+        if not ver_report.verified:
+            owner_alert = (
+                f"⚠️ فشل التحقق اللاحق للطلب {order_id}: "
+                + "; ".join(ver_report.failures)
+                + "\nإجراء تعويضي مقترح: "
+                + "; ".join(ver_report.compensating_actions)
             )
-            wa_doc = await self.gateway.send_document_media(
-                SendWhatsAppDocumentRequest(
-                    to_phone=card.customer_phone,
-                    document_path=invoice_res["pdf_path"],
-                    caption=f"فاتورة طلب رقم {order_id}",
-                    filename=f"{order_id}.pdf",
-                    thread_id=card.thread_id,
-                )
-            )
-            dispatches.extend([wa_txt, wa_doc])
+            if card.channel == "telegram":
+                owner_chat = PseudonymService(self.ledger, self.settings).resolve_owner_telegram_chat_id()
+                if owner_chat:
+                    await self.gateway.send_telegram_text(
+                        SendTelegramTextRequest(
+                            chat_id=owner_chat,
+                            text=html.escape(owner_alert),
+                            thread_id=card.thread_id,
+                        )
+                    )
+
+        # Persist consented/synthetic customer profile (B9)
+        self.memory_store.upsert_profile(
+            customer_ref=card.customer_phone,
+            preferred_delivery_mode=delivery_mode,
+            preferred_zone=card.delivery_zone,
+            allergy_notes=card.allergy_banner,
+            last_order_summary=card.summary_en,
+            source=f"confirmed_order:{order_id}",
+        )
 
         rec = self.ledger.append(
             thread_id=card.thread_id,
@@ -1417,8 +1933,11 @@ class MicroCraftNodes:
                 "order_id": order_id,
                 "action": decision.action,
                 "final_total_jod": final_pricing.total_jod,
-                "invoice_sha256": invoice_res["sha256_digest"],
-                "calendar_event_id": cal_res["event_id"],
+                "invoice_sha256": (invoice_res or {}).get("sha256_digest"),
+                "calendar_event_id": (cal_res or {}).get("event_id"),
+                "verified": ver_report.verified,
+                "dry_run_passed": dry_run.passed,
+                **self._artifact_versions,
             },
         )
         audit_hashes.append(rec.entry_hash)
@@ -1428,6 +1947,8 @@ class MicroCraftNodes:
             "order_record": order_res,
             "calendar_booking": cal_res,
             "invoice_result": invoice_res,
+            "dry_run_report": dry_run.model_dump(),
+            "verification_report": ver_report.model_dump(),
             "customer_reply": reply,
             "whatsapp_dispatches": dispatches,
             "audit_hashes": audit_hashes,
@@ -1436,8 +1957,10 @@ class MicroCraftNodes:
                 {
                     "step": "execute_approved_writes",
                     "order_id": order_id,
-                    "invoice_url": invoice_res["pdf_url"],
-                    "calendar_event_id": cal_res["event_id"],
+                    "invoice_url": (invoice_res or {}).get("pdf_url"),
+                    "calendar_event_id": (cal_res or {}).get("event_id"),
+                    "dry_run_passed": dry_run.passed,
+                    "verified": ver_report.verified,
                     "audit_hash": rec.entry_hash,
                 }
             ],

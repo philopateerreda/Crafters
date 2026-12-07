@@ -1,0 +1,9 @@
+{
+  "phase_map_version": "phase-tool-map-v2.0.0",
+  "phases": {
+    "INQUIRY": ["match_menu", "lookup_zone_fee", "read_menu_catalog"],
+    "ORDER_BUILD": ["match_menu", "price_order", "check_bom", "parse_arabic_datetime", "lookup_zone_fee", "read_customer_last_order"],
+    "SLOT_SELECT": ["parse_arabic_datetime", "find_oven_slots", "nearest_slots", "check_oven_availability"],
+    "CONFIRM": []
+  }
+}

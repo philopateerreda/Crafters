@@ -258,16 +258,7 @@ class System2Extractor:
             else prompt
         )
 
-        models_to_try = list(
-            dict.fromkeys(
-                [
-                    self.settings.gemini_primary_model,
-                    self.settings.gemini_fallback_model,
-                    "gemini-3.5-flash",
-                    "gemini-2.5-flash-lite",
-                ]
-            )
-        )
+        models_to_try = self.settings.gemini_model_chain
         for model_name in models_to_try:
             raw_json = ""
             try:
@@ -276,6 +267,7 @@ class System2Extractor:
                     contents=contents,
                     config=types.GenerateContentConfig(
                         temperature=0.0,
+                        seed=42,
                         response_mime_type="application/json",
                         response_schema=_GeminiExtractionSchema,
                     ),
@@ -294,6 +286,7 @@ class System2Extractor:
                         contents=repair_prompt,
                         config=types.GenerateContentConfig(
                             temperature=0.0,
+                            seed=42,
                             response_mime_type="application/json",
                             response_schema=_GeminiExtractionSchema,
                         ),

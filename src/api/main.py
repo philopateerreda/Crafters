@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hmac
 import json
@@ -20,6 +21,7 @@ from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
     RedirectResponse,
+    StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -169,6 +171,8 @@ def create_app(
             "local_fallback": settings.local_fallback,
             "strict_live_ai": settings.strict_live_ai,
             "system1_backend": settings.system1_backend,
+            "planner_mode": eng.nodes.last_planner_mode,
+            "tool_count": len(eng.nodes.tool_registry.list_specs()),
             "telegram_configured": tg_configured,
             "telegram_mode": settings.telegram_mode,
             "telegram_backend": "live" if tg_configured else "mirror",
@@ -300,7 +304,66 @@ def create_app(
         eng = _engine(request)
         state = await eng.get_thread_state(thread_id)
         audit = [r.model_dump() for r in eng.nodes.ledger.get_thread_records(thread_id)]
-        return {"state": state, "audit_records": audit}
+        trace_events = eng.nodes.broadcaster.get_history(thread_id)
+        return {"state": state, "audit_records": audit, "trace_events": trace_events}
+
+    @application.get("/api/trace/{thread_id}")
+    async def stream_trace(
+        thread_id: str,
+        request: Request,
+        once: bool = Query(default=False),
+    ) -> StreamingResponse:
+        eng = _engine(request)
+        broadcaster = eng.nodes.broadcaster
+        queue = broadcaster.subscribe(thread_id)
+
+        async def _event_stream():
+            try:
+                yield "retry: 2000\n\n"
+                for idx, evt in enumerate(broadcaster.get_history(thread_id)):
+                    payload = json.dumps(evt, ensure_ascii=False, default=str)
+                    yield f"id: {idx}\nevent: {evt.get('event_type', 'message')}\ndata: {payload}\n\n"
+                if once:
+                    return
+                seq = len(broadcaster.get_history(thread_id))
+                while not await request.is_disconnected():
+                    try:
+                        evt = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    payload = json.dumps(evt, ensure_ascii=False, default=str)
+                    yield f"id: {seq}\nevent: {evt.get('event_type', 'message')}\ndata: {payload}\n\n"
+                    seq += 1
+            finally:
+                broadcaster.unsubscribe(thread_id, queue)
+
+        return StreamingResponse(
+            _event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @application.get("/api/effects")
+    async def get_effects(
+        request: Request,
+        approval_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        return _engine(request).nodes.ledger.list_effects(approval_id=approval_id)
+
+    @application.post("/api/system/pause")
+    async def pause_system(request: Request) -> dict[str, Any]:
+        _engine(request).nodes.ledger.set_runtime_kv("system_paused", "true")
+        return {"status": "ok", "system_paused": True}
+
+    @application.post("/api/system/resume")
+    async def resume_system(request: Request) -> dict[str, Any]:
+        _engine(request).nodes.ledger.set_runtime_kv("system_paused", "false")
+        return {"status": "ok", "system_paused": False}
 
     @application.get("/api/catalog")
     async def get_catalog(request: Request) -> list[dict[str, Any]]:

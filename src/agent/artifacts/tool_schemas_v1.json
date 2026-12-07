@@ -1,0 +1,29 @@
+{
+  "tool_schema_version": "tool-schemas-v2.0.0",
+  "read_tools": [
+    "read_menu_catalog",
+    "lookup_zone_fee",
+    "read_inventory",
+    "read_customer_last_order",
+    "list_oven_bookings",
+    "check_oven_availability",
+    "list_orders"
+  ],
+  "compute_tools": [
+    "match_menu",
+    "price_order",
+    "check_bom",
+    "parse_arabic_datetime",
+    "find_oven_slots",
+    "nearest_slots"
+  ],
+  "write_tools_proposed_only": [
+    "upsert_order",
+    "book_oven_slot",
+    "deduct_inventory_bom",
+    "generate_invoice",
+    "cancel_oven_slot",
+    "record_procurement_list",
+    "send_order_confirmation"
+  ]
+}

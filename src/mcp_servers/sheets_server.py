@@ -556,5 +556,21 @@ def deduct_inventory_bom(request: DeductInventoryRequest) -> DeductInventoryResp
     return _backend().deduct_inventory_bom(request)
 
 
+@sheets_mcp.tool
+def record_procurement_list(
+    procurement_id: str,
+    target_date: str,
+    items: list[IngredientRequirement],
+    estimated_cost_jod: float,
+) -> dict[str, Any]:
+    """Persist an owner-approved procurement list."""
+    return _backend().record_procurement_list(
+        procurement_id=procurement_id,
+        target_date=target_date,
+        items=items,
+        estimated_cost_jod=estimated_cost_jod,
+    )
+
+
 if __name__ == "__main__":
     sheets_mcp.run()

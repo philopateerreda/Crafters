@@ -2,7 +2,8 @@
   let currentThreadId = `console-${Date.now().toString(36)}`;
   let presetsData = {};
   let activeTab = "orders";
-  let lastState = null;
+  let systemPaused = false;
+  let traceSource = null;
 
   const els = {
     threadIdDisplay: document.getElementById("threadIdDisplay"),
@@ -12,6 +13,8 @@
     messageForm: document.getElementById("messageForm"),
     messageInput: document.getElementById("messageInput"),
     recordMicBtn: document.getElementById("recordMicBtn"),
+    uploadAudioBtn: document.getElementById("uploadAudioBtn"),
+    audioUploadInput: document.getElementById("audioUploadInput"),
     sttProviderSelect: document.getElementById("sttProviderSelect"),
     newThreadBtn: document.getElementById("newThreadBtn"),
     quickFollowupBar: document.getElementById("quickFollowupBar"),
@@ -19,22 +22,121 @@
     quickPickupBtn: document.getElementById("quickPickupBtn"),
     healthBadge: document.getElementById("healthBadge"),
     auditBadge: document.getElementById("auditBadge"),
+    pauseToggleBtn: document.getElementById("pauseToggleBtn"),
     verifyAuditBtn: document.getElementById("verifyAuditBtn"),
     pathBadge: document.getElementById("pathBadge"),
     latencyBadge: document.getElementById("latencyBadge"),
     sttBox: document.getElementById("sttBox"),
     s1Box: document.getElementById("s1Box"),
+    planBox: document.getElementById("planBox"),
     detBox: document.getElementById("detBox"),
+    evidenceBox: document.getElementById("evidenceBox"),
     stepsBox: document.getElementById("stepsBox"),
+    sseLiveBox: document.getElementById("sseLiveBox"),
+    pendingHitlBar: document.getElementById("pendingHitlBar"),
+    pendingHitlSelect: document.getElementById("pendingHitlSelect"),
     hitlStatusBadge: document.getElementById("hitlStatusBadge"),
     hitlCardContainer: document.getElementById("hitlCardContainer"),
     invoiceLinkBox: document.getElementById("invoiceLinkBox"),
     recordsContent: document.getElementById("recordsContent"),
   };
 
+  function escapeHtml(value) {
+    return String(value ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function safePdfPath(rawUrl) {
+    const val = String(rawUrl ?? "");
+    if (/^\/api\/invoices\/[A-Za-z0-9_.-]+\.pdf$/.test(val)) {
+      return val;
+    }
+    return null;
+  }
+
+  function appendSseLine(evt) {
+    if (!els.sseLiveBox) return;
+    const item = document.createElement("div");
+    const kind = escapeHtml(evt.event_type || "event");
+    const plan = escapeHtml((evt.plan_id || "").slice(0, 12));
+    const detail = escapeHtml(
+      evt.payload?.tool_name || evt.payload?.reason || evt.payload?.outcome || ""
+    );
+    item.innerHTML = `<code>${kind}</code> <span class="muted">${plan}${detail ? ` — ${detail}` : ""}</span>`;
+    els.sseLiveBox.appendChild(item);
+    while (els.sseLiveBox.children.length > 20) {
+      els.sseLiveBox.removeChild(els.sseLiveBox.firstChild);
+    }
+    els.sseLiveBox.scrollTop = els.sseLiveBox.scrollHeight;
+  }
+
+  function connectSse(threadId) {
+    if (traceSource) {
+      traceSource.close();
+      traceSource = null;
+    }
+    if (els.sseLiveBox) {
+      els.sseLiveBox.innerHTML = "";
+    }
+    if (!window.EventSource) return;
+    try {
+      traceSource = new EventSource(`/api/trace/${encodeURIComponent(threadId)}`);
+      const eventTypes = [
+        "plan_created",
+        "tool_called",
+        "tool_result",
+        "replan",
+        "gate_blocked",
+        "guard_blocked",
+        "hitl_dispatched",
+        "dry_run_report",
+        "watchdog_stop",
+        "planner_stuck",
+        "verification_done",
+      ];
+      eventTypes.forEach((evName) => {
+        traceSource.addEventListener(evName, (msg) => {
+          try {
+            appendSseLine(JSON.parse(msg.data));
+          } catch {
+            // Ignore malformed SSE event payload
+          }
+        });
+      });
+    } catch {
+      // SSE optional fallback
+    }
+  }
+
+  function resetTraceBoxes() {
+    els.pathBadge.textContent = "جاهز";
+    els.pathBadge.className = "badge badge-neutral";
+    els.latencyBadge.textContent = "0 ms";
+    els.sttBox.innerHTML = '<span class="muted">في انتظار رسالة أو تسجيل صوتي...</span>';
+    els.s1Box.innerHTML = '<span class="muted">لا توجد بيانات تصنيف بعد.</span>';
+    if (els.planBox) {
+      els.planBox.innerHTML = '<span class="muted">لا توجد خطة تنفيذ نشطة بعد.</span>';
+    }
+    els.detBox.innerHTML =
+      '<span class="muted">الأسعار، العربون، المخزون (BOM)، وسعة الفرن تحسب حتمياً هنا بدون أي صلاحية للـ LLM.</span>';
+    if (els.evidenceBox) {
+      els.evidenceBox.innerHTML =
+        '<span class="muted">ستظهر هنا الحقائق الموثقة (fact_ledger)، فحص الجاهزية، وتقرير التحقق بعد التنفيذ.</span>';
+    }
+    els.stepsBox.innerHTML = '<span class="muted">لم يتم تنفيذ مسار بعد.</span>';
+    if (els.sseLiveBox) {
+      els.sseLiveBox.innerHTML = "";
+    }
+  }
+
   function setThreadId(newId) {
     currentThreadId = newId;
     els.threadIdDisplay.textContent = currentThreadId;
+    connectSse(currentThreadId);
   }
 
   function appendBubble(sender, text) {
@@ -51,14 +153,48 @@
     try {
       const res = await fetch("/health");
       const data = await res.json();
-      const modeTag = data.strict_live_ai ? "Live AI" : data.system1_backend;
-      els.healthBadge.textContent = `النظام: متصل (${modeTag})`;
-      els.healthBadge.className = "badge badge-ok";
+      const plannerTag = data.planner_mode ? ` | Planner: ${data.planner_mode}` : "";
+      const modeTag = (data.strict_live_ai ? "Live AI" : data.system1_backend) + plannerTag;
+      systemPaused = Boolean(data.system_paused);
+      if (els.pauseToggleBtn) {
+        els.pauseToggleBtn.textContent = systemPaused ? "▶️ استئناف الكتابة" : "⏸️ إيقاف الكتابة";
+        els.pauseToggleBtn.className = `btn btn-sm ${systemPaused ? "btn-danger" : "btn-outline"}`;
+      }
+      els.healthBadge.textContent = systemPaused
+        ? `النظام: متوقف مؤقتاً (/pause) (${modeTag})`
+        : `النظام: متصل (${modeTag})`;
+      els.healthBadge.className = `badge ${systemPaused ? "badge-warn" : "badge-ok"}`;
       els.auditBadge.textContent = `سلسلة SHA-256: ${data.audit_chain_valid ? "سليمة ✅" : "خلل ❌"} (${data.audit_records})`;
       els.auditBadge.className = `badge ${data.audit_chain_valid ? "badge-ok" : "badge-err"}`;
+      await refreshPendingSwitcher();
     } catch {
       els.healthBadge.textContent = "النظام: غير متصل";
       els.healthBadge.className = "badge badge-err";
+    }
+  }
+
+  async function refreshPendingSwitcher() {
+    if (!els.pendingHitlBar || !els.pendingHitlSelect) return;
+    try {
+      const res = await fetch("/api/hitl/pending");
+      const items = await res.json();
+      if (!Array.isArray(items) || !items.length) {
+        els.pendingHitlBar.classList.add("hidden");
+        els.pendingHitlSelect.innerHTML = "";
+        return;
+      }
+      els.pendingHitlBar.classList.remove("hidden");
+      const opts = ['<option value="">-- اختر بطاقة معلقة للعرض --</option>'].concat(
+        items.map(
+          (it) =>
+            `<option value="${escapeHtml(it.thread_id)}"${
+              it.thread_id === currentThreadId ? " selected" : ""
+            }>${escapeHtml(it.approval_id)} | ${escapeHtml(it.thread_id)} (${escapeHtml(it.status)})</option>`
+        )
+      );
+      els.pendingHitlSelect.innerHTML = opts.join("");
+    } catch {
+      els.pendingHitlBar.classList.add("hidden");
     }
   }
 
@@ -66,36 +202,47 @@
     const urlMap = {
       orders: "/api/orders",
       calendar: "/api/calendar",
+      telegram: "/api/telegram/outbox",
       outbox: "/api/outbox",
+      effects: "/api/effects",
     };
+    const url = urlMap[activeTab] || "/api/orders";
     try {
-      const res = await fetch(urlMap[activeTab]);
+      const res = await fetch(url);
       const items = await res.json();
-      if (!items.length) {
+      if (!Array.isArray(items) || !items.length) {
         els.recordsContent.innerHTML = '<div class="muted">لا توجد سجلات حالياً.</div>';
         return;
       }
-      els.recordsContent.innerHTML = items.slice(0, 10).map((it) => {
-        if (activeTab === "orders") {
-          const total = it.pricing ? `${Number(it.pricing.total_jod).toFixed(2)} د.أ` : "—";
-          const invBtn = it.invoice_path
-            ? ` | <a href="/api/invoices/${encodeURIComponent(it.order_id)}.pdf" target="_blank">فاتورة PDF</a>`
-            : "";
-          return `<div class="record-item"><strong>${it.order_id}</strong> — ${it.customer_name} (${it.status}) | ${total}${invBtn}</div>`;
-        }
-        if (activeTab === "calendar") {
-          return `<div class="record-item"><strong>${it.event_id}</strong> — ${it.summary} | <code>${it.slot_start}</code> (${it.required_oven_units} وحدات فرن)</div>`;
-        }
-        return `<div class="record-item"><strong>${it.message_type}</strong> → ${it.to_phone} [${it.backend}] <code>${it.message_id}</code></div>`;
-      }).join("");
+      els.recordsContent.innerHTML = items
+        .slice(0, 12)
+        .map((it) => {
+          if (activeTab === "orders") {
+            const total = it.pricing ? `${Number(it.pricing.total_jod).toFixed(2)} د.أ` : "—";
+            const invBtn = it.invoice_path
+              ? ` | <a href="/api/invoices/${encodeURIComponent(it.order_id)}.pdf" target="_blank" rel="noopener">فاتورة PDF</a>`
+              : "";
+            return `<div class="record-item"><strong>${escapeHtml(it.order_id)}</strong> — ${escapeHtml(it.customer_name)} (${escapeHtml(it.status)}) | ${escapeHtml(total)}${invBtn}</div>`;
+          }
+          if (activeTab === "calendar") {
+            return `<div class="record-item"><strong>${escapeHtml(it.event_id)}</strong> — ${escapeHtml(it.summary)} | <code>${escapeHtml(it.slot_start)}</code> (${escapeHtml(it.required_oven_units)} وحدات فرن)</div>`;
+          }
+          if (activeTab === "telegram") {
+            return `<div class="record-item"><strong>${escapeHtml(it.kind || "text")}</strong> → ${escapeHtml(it.chat_id)} [${escapeHtml(it.backend)}] <code>${escapeHtml(it.message_id)}</code></div>`;
+          }
+          if (activeTab === "effects") {
+            return `<div class="record-item"><code>${escapeHtml(it.tool_name)}</code> [${escapeHtml(it.status)}] | <code>${escapeHtml(it.idempotency_key)}</code></div>`;
+          }
+          return `<div class="record-item"><strong>${escapeHtml(it.message_type)}</strong> → ${escapeHtml(it.to_phone)} [${escapeHtml(it.backend)}] <code>${escapeHtml(it.message_id)}</code></div>`;
+        })
+        .join("");
     } catch {
       els.recordsContent.innerHTML = '<div class="muted">تعذر تحميل السجلات.</div>';
     }
   }
 
   function renderTrace(res) {
-    lastState = res;
-    els.pathBadge.textContent = res.execution_path || res.status;
+    els.pathBadge.textContent = res.execution_path || res.status || "—";
     els.pathBadge.className = `badge ${res.interrupted ? "badge-warn" : "badge-info"}`;
 
     if (res.clarification_needed) {
@@ -107,61 +254,125 @@
     if (res.stt_result) {
       const stt = res.stt_result;
       els.sttBox.innerHTML = `
-        <div><strong>المزود:</strong> <code>${stt.provider}</code> | <strong>الثقة:</strong> ${(stt.confidence * 100).toFixed(0)}%</div>
-        <div><strong>النص:</strong> ${stt.transcript || "—"}</div>
+        <div><strong>المزود:</strong> <code>${escapeHtml(stt.provider)}</code> | <strong>الثقة:</strong> ${(Number(stt.confidence || 0) * 100).toFixed(0)}%</div>
+        <div><strong>النص:</strong> ${escapeHtml(stt.transcript || "—")}</div>
       `;
+    } else {
+      els.sttBox.innerHTML = '<span class="muted">رسالة نصية مباشرة (بدون STT).</span>';
     }
 
     if (res.triage_result) {
       const t = res.triage_result;
       const p = res.policy_decision || {};
-      els.latencyBadge.textContent = `${Number(t.latency_ms).toFixed(2)} ms`;
-      const sorted = Object.entries(t.intent_probs || {}).sort((a, b) => b[1] - a[1]).slice(0, 4);
-      const bars = sorted.map(([k, v]) => `
-        <div class="prob-row">
-          <span>${k}</span>
-          <div class="prob-bar-bg"><div class="prob-bar-fill" style="width:${Math.min(100, v * 100)}%"></div></div>
-          <span>${(v * 100).toFixed(0)}%</span>
-        </div>
-      `).join("");
+      els.latencyBadge.textContent = `${Number(t.latency_ms || 0).toFixed(2)} ms`;
+      const sorted = Object.entries(t.intent_probs || {})
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4);
+      const bars = sorted
+        .map(([k, v]) => {
+          const pct = Math.max(0, Math.min(100, Number(v || 0) * 100));
+          return `
+            <div class="prob-row">
+              <span>${escapeHtml(k)}</span>
+              <div class="prob-bar-bg"><div class="prob-bar-fill" style="width:${pct}%"></div></div>
+              <span>${pct.toFixed(0)}%</span>
+            </div>
+          `;
+        })
+        .join("");
       els.s1Box.innerHTML = `
-        <div><strong>Backend:</strong> <code>${t.backend_used}</code> | <strong>Intent:</strong> <code>${t.intent}</code> | <strong>Route:</strong> <code>${p.route || "—"}</code></div>
-        <div><strong>Conformal Set:</strong> ${JSON.stringify(t.prediction_set)} | <strong>Allergy:</strong> ${p.allergy_flag ? "⚠️ نعم" : "لا"}</div>
+        <div><strong>Backend:</strong> <code>${escapeHtml(t.backend_used)}</code> | <strong>Intent:</strong> <code>${escapeHtml(t.intent)}</code> | <strong>Route:</strong> <code>${escapeHtml(p.route || "—")}</code></div>
+        <div><strong>Conformal Set:</strong> ${escapeHtml(JSON.stringify(t.prediction_set || []))} | <strong>Allergy:</strong> ${p.allergy_flag ? "⚠️ نعم" : "لا"}</div>
         <div style="margin-top:6px">${bars}</div>
       `;
+    } else {
+      els.s1Box.innerHTML = '<span class="muted">لا توجد بيانات تصنيف.</span>';
+    }
+
+    if (els.planBox) {
+      const plan = res.agent_plan;
+      if (plan && Array.isArray(plan.steps)) {
+        const phases = (
+          res.active_phases && res.active_phases.length
+            ? res.active_phases
+            : (plan.sub_goals || []).map((sg) => sg.phase)
+        )
+          .filter(Boolean)
+          .map((ph) => `<code>${escapeHtml(ph)}</code>`)
+          .join(" + ");
+        const stepItems = plan.steps
+          .map(
+            (st) =>
+              `<li><code>${escapeHtml(st.id)}</code>: <code>${escapeHtml(st.tool)}</code> — ${escapeHtml(st.why || "")}</li>`
+          )
+          .join("");
+        els.planBox.innerHTML = `
+          <div><strong>النمط:</strong> <code>${escapeHtml(res.planner_mode || plan.model_used || "deterministic")}</code> | <strong>المراحل:</strong> ${phases || "—"} | <strong>الإجراءات المقترحة:</strong> ${escapeHtml((plan.proposed_actions || []).length)}</div>
+          ${stepItems ? `<ul style="margin:6px 0 0;padding-right:18px">${stepItems}</ul>` : ""}
+        `;
+      } else {
+        els.planBox.innerHTML = '<span class="muted">لم يُنشأ مخطط أدوات لهذه الخطوة.</span>';
+      }
     }
 
     if (res.pricing || res.inventory_check || res.oven_slot) {
       const pr = res.pricing;
       const inv = res.inventory_check;
       const slot = res.oven_slot;
-      const itemsHtml = (res.matched_lines || []).map((l) =>
-        `<li>${l.quantity}x ${l.name_ar} — <strong>${Number(l.line_total_jod).toFixed(2)} د.أ</strong>${l.custom_inscription ? ` (كتابة: ${l.custom_inscription})` : ""}</li>`
-      ).join("");
+      const itemsHtml = (res.matched_lines || [])
+        .map(
+          (l) =>
+            `<li>${escapeHtml(l.quantity)}x ${escapeHtml(l.name_ar)} — <strong>${Number(l.line_total_jod || 0).toFixed(2)} د.أ</strong>${l.custom_inscription ? ` (كتابة: ${escapeHtml(l.custom_inscription)})` : ""}</li>`
+        )
+        .join("");
       els.detBox.innerHTML = `
         ${itemsHtml ? `<ul style="margin:0 0 6px;padding-right:18px">${itemsHtml}</ul>` : ""}
-        ${pr ? `<div><strong>الإجمالي:</strong> ${pr.total_jod.toFixed(2)} د.أ (توصيل: ${pr.delivery_fee_jod.toFixed(2)} د.أ) | <strong>العربون:</strong> ${pr.deposit_required_jod.toFixed(2)} د.أ | <strong>خصم LLM:</strong> ${pr.discount_applied_jod.toFixed(2)} د.أ</div>` : ""}
-        ${inv ? `<div><strong>المخزون (BOM):</strong> ${inv.sufficient ? "✅ متوفر" : `⚠️ نقص ${inv.shortages.length} مواد`}</div>` : ""}
-        ${slot ? `<div><strong>سعة الفرن:</strong> ${slot.available ? "✅ متاح" : `⚠️ تعارض (${slot.conflict_reason})`} | <code>${slot.requested_slot_start}</code></div>` : ""}
+        ${pr ? `<div><strong>الإجمالي:</strong> ${Number(pr.total_jod).toFixed(2)} د.أ (توصيل: ${Number(pr.delivery_fee_jod).toFixed(2)} د.أ) | <strong>العربون:</strong> ${Number(pr.deposit_required_jod).toFixed(2)} د.أ | <strong>خصم LLM:</strong> ${Number(pr.discount_applied_jod).toFixed(2)} د.أ</div>` : ""}
+        ${inv ? `<div><strong>المخزون (BOM):</strong> ${inv.sufficient ? "✅ متوفر" : `⚠️ نقص ${escapeHtml((inv.shortages || []).length)} مواد`}</div>` : ""}
+        ${slot ? `<div><strong>سعة الفرن:</strong> ${slot.available ? "✅ متاح" : `⚠️ تعارض (${escapeHtml(slot.conflict_reason)})`} | <code>${escapeHtml(slot.requested_slot_start)}</code></div>` : ""}
       `;
     } else if (res.execution_path === "FAST_INQUIRY") {
       els.detBox.innerHTML = '<div class="badge badge-ok">مسار الاستفسار السريع — قراءة فقط من الكتالوج (بدون محرك أو HITL)</div>';
+    } else {
+      els.detBox.innerHTML = '<span class="muted">بانتظار استكمال تفاصيل الطلب لتشغيل المحرك الحتمي.</span>';
     }
 
-    const stepsHtml = (res.trace_events || []).map((e) => `<code>${e.step}</code>`).join(" → ");
+    if (els.evidenceBox) {
+      const ev = res.evidence_bundle;
+      const dry = res.dry_run_report;
+      const ver = res.verification_report;
+      if (ev || dry || ver) {
+        const evFacts = ev && Array.isArray(ev.evidence) ? ev.evidence : [];
+        const evHtml = ev
+          ? `<div><strong>الأدلة (${escapeHtml(evFacts.length)} حقيقة موثقة):</strong> <code>${escapeHtml(ev.plan_id || "—")}</code></div>`
+          : "";
+        const dryHtml = dry
+          ? `<div><strong>فحص الجاهزية (DryRun):</strong> ${dry.passed ? "✅ جاهز" : `❌ ${escapeHtml((dry.errors || []).join("، "))}`}</div>`
+          : "";
+        const verHtml = ver
+          ? `<div><strong>التحقق بعد التنفيذ:</strong> ${ver.verified ? "✅ مطابق" : `⚠️ فروقات (${escapeHtml((ver.failures || []).join("، "))})`}</div>`
+          : "";
+        els.evidenceBox.innerHTML = `${evHtml}${dryHtml}${verHtml}`;
+      } else {
+        els.evidenceBox.innerHTML = '<span class="muted">لا توجد حزمة أدلة في هذه الخطوة.</span>';
+      }
+    }
+
+    const stepsHtml = (res.trace_events || []).map((e) => `<code>${escapeHtml(e.step)}</code>`).join(" → ");
     const lastHash = (res.audit_hashes || []).slice(-1)[0] || "—";
     els.stepsBox.innerHTML = `
       <div>${stepsHtml || "—"}</div>
-      <div style="margin-top:6px"><strong>آخر بصمة SHA-256:</strong> <code>${lastHash.slice(0, 24)}...</code></div>
+      <div style="margin-top:6px"><strong>آخر بصمة SHA-256:</strong> <code>${escapeHtml(lastHash.slice(0, 24))}...</code></div>
     `;
 
     renderHitlCard(res);
 
-    if (res.invoice_result && res.invoice_result.pdf_url) {
+    const safePdf = res.invoice_result ? safePdfPath(res.invoice_result.pdf_url) : null;
+    if (safePdf) {
       els.invoiceLinkBox.classList.remove("hidden");
       els.invoiceLinkBox.innerHTML = `
-        <span>✅ تم إصدار الفاتورة العربية (${res.invoice_result.file_size_bytes} بايت)</span>
-        <a class="btn btn-sm btn-primary" href="${res.invoice_result.pdf_url}" target="_blank">فتح فاتورة PDF 📄</a>
+        <span>✅ تم إصدار الفاتورة العربية (${escapeHtml(res.invoice_result.file_size_bytes)} بايت)</span>
+        <a class="btn btn-sm btn-primary" href="${escapeHtml(safePdf)}" target="_blank" rel="noopener">فتح فاتورة PDF 📄</a>
       `;
     } else {
       els.invoiceLinkBox.classList.add("hidden");
@@ -174,8 +385,8 @@
       els.hitlStatusBadge.className = `badge ${res.order_record ? "badge-ok" : "badge-neutral"}`;
       if (res.owner_decision) {
         els.hitlCardContainer.innerHTML = `
-          <div><strong>قرار المالك:</strong> <code>${res.owner_decision.action}</code></div>
-          <div>${res.customer_reply || ""}</div>
+          <div><strong>قرار المالك:</strong> <code>${escapeHtml(res.owner_decision.action)}</code></div>
+          <div>${escapeHtml(res.customer_reply || "")}</div>
         `;
       } else {
         els.hitlCardContainer.innerHTML = '<div class="muted">لا توجد بطاقة موافقة معلقة على هذه المحادثة.</div>';
@@ -187,26 +398,26 @@
     els.hitlStatusBadge.textContent = `بانتظار المالك (${card.approval_id}) ⏸️`;
     els.hitlStatusBadge.className = "badge badge-warn";
 
-    const allergyHtml = card.allergy_banner ? `<div class="banner-allergy">${card.allergy_banner}</div>` : "";
-    const securityHtml = card.security_banner ? `<div class="banner-security">${card.security_banner}</div>` : "";
-    const defaultTotal = card.pricing ? card.pricing.total_jod : 0;
-    const defaultDeposit = card.pricing ? card.pricing.deposit_required_jod : 0;
+    const allergyHtml = card.allergy_banner ? `<div class="banner-allergy">${escapeHtml(card.allergy_banner)}</div>` : "";
+    const securityHtml = card.security_banner ? `<div class="banner-security">${escapeHtml(card.security_banner)}</div>` : "";
+    const defaultTotal = card.pricing ? Number(card.pricing.total_jod) : 0;
+    const defaultDeposit = card.pricing ? Number(card.pricing.deposit_required_jod) : 0;
     const defaultSlot = card.oven_slot ? card.oven_slot.requested_slot_start : "";
 
     els.hitlCardContainer.innerHTML = `
       ${allergyHtml}
       ${securityHtml}
-      <div><strong>نوع البطاقة:</strong> <code>${card.card_type}</code> | <strong>المرجع:</strong> <code>${card.approval_id}</code></div>
-      <div style="white-space:pre-wrap; margin-top:6px;">${card.summary_ar}</div>
+      <div><strong>نوع البطاقة:</strong> <code>${escapeHtml(card.card_type)}</code> | <strong>المرجع:</strong> <code>${escapeHtml(card.approval_id)}</code></div>
+      <div style="white-space:pre-wrap; margin-top:6px;">${escapeHtml(card.summary_ar)}</div>
       <div class="hitl-actions">
         <button id="hitlApproveBtn" class="btn btn-accent" type="button">اعتماد وتنفيذ ✅</button>
         <button id="hitlToggleEditBtn" class="btn btn-secondary" type="button">تعديل واعتماد ✏️</button>
         <button id="hitlRejectBtn" class="btn btn-danger" type="button">رفض ❌</button>
       </div>
       <div id="hitlEditDrawer" class="edit-drawer hidden">
-        <label>المجموع النهائي (د.أ): <input id="editTotalInput" type="number" step="0.5" value="${defaultTotal}" /></label>
-        <label>العربون (د.أ): <input id="editDepositInput" type="number" step="0.5" value="${defaultDeposit}" /></label>
-        <label>موعد الفرن (ISO): <input id="editSlotInput" type="text" value="${defaultSlot}" /></label>
+        <label>المجموع النهائي (د.أ): <input id="editTotalInput" type="number" step="0.5" value="${escapeHtml(defaultTotal)}" /></label>
+        <label>العربون (د.أ): <input id="editDepositInput" type="number" step="0.5" value="${escapeHtml(defaultDeposit)}" /></label>
+        <label>موعد الفرن (ISO): <input id="editSlotInput" type="text" value="${escapeHtml(defaultSlot)}" /></label>
         <label>ملاحظة المالك: <input id="editNotesInput" type="text" placeholder="تعديل من المالك..." /></label>
         <button id="hitlConfirmEditBtn" class="btn btn-primary" style="grid-column: span 2;" type="button">حفظ التعديل والاعتماد ✅</button>
       </div>
@@ -276,6 +487,48 @@
     } catch (err) {
       appendBubble("agent", "⚠️ خطأ: " + err.message);
     }
+  }
+
+  async function uploadAudioBlob(blob, filename, labelPrefix) {
+    const audioUrl = URL.createObjectURL(blob);
+    const empty = els.chatLog.querySelector(".chat-empty");
+    if (empty) empty.remove();
+    const voiceBubble = document.createElement("div");
+    voiceBubble.className = "bubble bubble-user";
+    const statusDiv = document.createElement("div");
+    statusDiv.textContent = labelPrefix;
+    const audioEl = document.createElement("audio");
+    audioEl.controls = true;
+    audioEl.src = audioUrl;
+    audioEl.style.maxWidth = "100%";
+    audioEl.style.height = "32px";
+    audioEl.style.marginTop = "6px";
+    voiceBubble.appendChild(statusDiv);
+    voiceBubble.appendChild(audioEl);
+    els.chatLog.appendChild(voiceBubble);
+    els.chatLog.scrollTop = els.chatLog.scrollHeight;
+
+    const form = new FormData();
+    form.append("audio_file", blob, filename);
+    form.append("thread_id", currentThreadId);
+    form.append("customer_phone", els.phoneInput.value.trim() || "0790000010");
+    form.append("customer_name", els.nameInput.value.trim() || "عميل");
+    if (els.sttProviderSelect) {
+      form.append("stt_provider", els.sttProviderSelect.value);
+    }
+
+    const res = await fetch("/api/console/audio", { method: "POST", body: form });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    if (data.stt_result) {
+      const prov = data.stt_result.provider || "stt";
+      const txt = data.stt_result.transcript || "—";
+      statusDiv.textContent = `🎙️ [${prov}]: "${txt}"`;
+    }
+    if (data.customer_reply) appendBubble("agent", data.customer_reply);
+    renderTrace(data);
+    await refreshHealth();
+    await refreshRecords();
   }
 
   // Enter sends message immediately; Shift+Enter inserts newline
@@ -370,43 +623,11 @@
           } catch {
             // Keep raw webm blob if browser decodeAudioData is unavailable
           }
-
-          const audioUrl = URL.createObjectURL(uploadBlob);
-          const empty = els.chatLog.querySelector(".chat-empty");
-          if (empty) empty.remove();
-          const voiceBubble = document.createElement("div");
-          voiceBubble.className = "bubble bubble-user";
-          voiceBubble.innerHTML = `
-            <div>🎙️ جاري إرسال الملف الصوتي (${recSeconds}ث) إلى ElevenLabs + Gemini Audio...</div>
-            <audio controls src="${audioUrl}" style="max-width:100%;height:32px;margin-top:6px;"></audio>
-          `;
-          els.chatLog.appendChild(voiceBubble);
-          els.chatLog.scrollTop = els.chatLog.scrollHeight;
-
-          const form = new FormData();
-          form.append("audio_file", uploadBlob, filename);
-          form.append("thread_id", currentThreadId);
-          form.append("customer_phone", els.phoneInput.value.trim() || "0790000010");
-          form.append("customer_name", els.nameInput.value.trim() || "عميل");
-          if (els.sttProviderSelect) {
-            form.append("stt_provider", els.sttProviderSelect.value);
-          }
-
-          const res = await fetch("/api/console/audio", { method: "POST", body: form });
-          const data = await res.json();
-          if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-          if (data.stt_result) {
-            const labelEl = voiceBubble.querySelector("div");
-            if (labelEl) {
-              const prov = data.stt_result.provider || "stt";
-              const txt = data.stt_result.transcript || "—";
-              labelEl.textContent = `🎙️ [${prov}]: "${txt}"`;
-            }
-          }
-          if (data.customer_reply) appendBubble("agent", data.customer_reply);
-          renderTrace(data);
-          await refreshHealth();
-          await refreshRecords();
+          await uploadAudioBlob(
+            uploadBlob,
+            filename,
+            `🎙️ جاري إرسال الملف الصوتي (${recSeconds}ث)...`
+          );
         } catch (err) {
           appendBubble("agent", "⚠️ تعذر إرسال الصوت: " + err.message);
         } finally {
@@ -428,11 +649,52 @@
     }
   });
 
+  if (els.uploadAudioBtn && els.audioUploadInput) {
+    els.uploadAudioBtn.addEventListener("click", () => els.audioUploadInput.click());
+    els.audioUploadInput.addEventListener("change", async () => {
+      const file = els.audioUploadInput.files && els.audioUploadInput.files[0];
+      if (!file) return;
+      try {
+        await uploadAudioBlob(file, file.name || "upload.wav", `📎 جاري إرسال: ${file.name}`);
+      } catch (err) {
+        appendBubble("agent", "⚠️ تعذر رفع الملف الصوتي: " + err.message);
+      } finally {
+        els.audioUploadInput.value = "";
+      }
+    });
+  }
+
+  if (els.pauseToggleBtn) {
+    els.pauseToggleBtn.addEventListener("click", async () => {
+      const endpoint = systemPaused ? "/api/system/resume" : "/api/system/pause";
+      await fetch(endpoint, { method: "POST" });
+      await refreshHealth();
+    });
+  }
+
+  if (els.pendingHitlSelect) {
+    els.pendingHitlSelect.addEventListener("change", async () => {
+      const selectedTid = els.pendingHitlSelect.value;
+      if (!selectedTid) return;
+      setThreadId(selectedTid);
+      resetTraceBoxes();
+      try {
+        const res = await fetch(`/api/threads/${encodeURIComponent(selectedTid)}`);
+        const data = await res.json();
+        const st = data.state || {};
+        renderTrace({ ...st, interrupted: Boolean(st.approval_card) });
+      } catch {
+        // Ignore fetch errors
+      }
+    });
+  }
+
   els.newThreadBtn.addEventListener("click", () => {
     setThreadId(`console-${Date.now().toString(36)}`);
     els.chatLog.innerHTML = '<div class="chat-empty">محادثة جديدة جاهزة.</div>';
     els.quickFollowupBar.classList.add("hidden");
     els.invoiceLinkBox.classList.add("hidden");
+    resetTraceBoxes();
     renderHitlCard({ interrupted: false });
   });
 
@@ -462,6 +724,9 @@
       if (!preset) return;
       setThreadId(`preset-${key}-${Date.now().toString(36)}`);
       els.chatLog.innerHTML = "";
+      els.quickFollowupBar.classList.add("hidden");
+      els.invoiceLinkBox.classList.add("hidden");
+      resetTraceBoxes();
       els.phoneInput.value = preset.phone;
       els.nameInput.value = preset.customer_name;
       await sendConsoleMessage(preset.text);
