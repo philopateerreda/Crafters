@@ -335,15 +335,19 @@ async def run_agent_eval(
                 else:
                     outcomes["resolved_without_hitl"] += 1
 
-                # Collect per-turn estimated cost/tokens from Watchdog / trace events
+                # Collect per-turn tokens & USD cost from TraceBroadcaster plan_created / Watchdog events
                 turn_tokens = 0
-                for evt in res.get("trace_events") or []:
-                    if isinstance(evt, dict) and evt.get("tokens_used"):
-                        turn_tokens += int(evt["tokens_used"])
-                # Estimate tokens deterministically when running offline fallback
-                if turn_tokens == 0 and res.get("agent_plan"):
-                    turn_tokens = 450 if mode == "scripted" else 900
-                turn_cost = (turn_tokens * 0.25) / 1_000_000.0
+                turn_cost = 0.0
+                for evt in engine.nodes.broadcaster.get_history(tid):
+                    pl = evt.get("payload") or {}
+                    if evt.get("event_type") == "plan_created":
+                        turn_tokens += int(pl.get("tokens_used") or 0)
+                        turn_cost += float(pl.get("estimated_cost_usd") or 0.0)
+                if mode == "scripted" and turn_tokens == 0 and res.get("agent_plan"):
+                    turn_tokens = 450
+                    turn_cost = (turn_tokens * 0.25) / 1_000_000.0
+                elif mode == "live" and turn_cost == 0.0 and turn_tokens > 0:
+                    turn_cost = (turn_tokens * 0.25) / 1_000_000.0
                 token_counts.append(float(turn_tokens))
                 costs.append(turn_cost)
                 cumulative_cost += turn_cost

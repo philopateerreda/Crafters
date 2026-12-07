@@ -669,6 +669,8 @@ class MicroCraftNodes:
                     "allowed_tools": sorted(allowed_tools_for_phases(active_phases)),
                     "sub_goals": [sg.model_dump() for sg in plan.sub_goals],
                     "steps": [s.model_dump() for s in plan.steps],
+                    "tokens_used": watchdog.tokens_used,
+                    "estimated_cost_usd": round(watchdog.estimated_cost_usd, 6),
                 },
             )
             plan_rec = self.ledger.append(
