@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import uuid
 from typing import TYPE_CHECKING, Any, Protocol
 
-from contracts.schemas import InboundMessage, OwnerDecision
+from contracts.mcp_contracts import (
+    FinalizeTelegramCardRequest,
+    SendTelegramTextRequest,
+    SendWhatsAppTextRequest,
+)
+from contracts.schemas import InboundMessage, OwnerApprovalCard, OwnerDecision
+from src.channels.cards import render_finalized_card_html
 from src.channels.privacy import PseudonymService
 from src.observability.tracing import redact_secrets
 
@@ -68,6 +75,16 @@ async def resume_hitl_decision(
         res = await engine.resume_hitl(thread_id=rec["thread_id"], decision=decision)
         return True, res
 
+    if decision.action == "approve" and (
+        (rec.get("card") or {}).get("card_type") == "deposit_followup"
+    ) and ledger.get_runtime_kv("system_paused") == "true":
+        return False, {
+            "error": "system_paused",
+            "status": "paused",
+            "approval_id": rec.get("approval_id"),
+            "detail": "System is paused via /pause; resume before dispatching deposit reminders.",
+        }
+
     claimed, current_rec = ledger.try_claim_hitl_decision(
         rec["run_id"],
         {"action": f"claiming:{decision.action}", "decided_by": decision.decided_by},
@@ -82,12 +99,106 @@ async def resume_hitl_decision(
         }
 
     try:
+        card_dict = rec.get("card") or {}
+        if card_dict.get("card_type") == "deposit_followup":
+            return await _execute_deposit_followup_decision(engine, rec, decision)
         res = await engine.resume_hitl(thread_id=rec["thread_id"], decision=decision)
         return True, res
     except Exception as exc:  # noqa: BLE001
         # Roll back claim to 'pending' ONLY if no writes occurred, or log failure safely
         logger.exception("HITL resume failed for %s: %s", rec["run_id"], redact_secrets(str(exc)))
         raise
+
+
+async def _execute_deposit_followup_decision(
+    engine: MicroCraftWorkflowEngine,
+    rec: dict[str, Any],
+    decision: OwnerDecision,
+) -> tuple[bool, dict[str, Any]]:
+    """Execute or reject a proactive deposit follow-up HITL card via guarded effects."""
+    ledger = engine.nodes.ledger
+    gateway = engine.nodes.gateway
+    card = OwnerApprovalCard.model_validate(rec["card"])
+
+    if decision.action == "approve" and ledger.get_runtime_kv("system_paused") == "true":
+        return False, {
+            "error": "system_paused",
+            "status": "paused",
+            "approval_id": card.approval_id,
+            "detail": "System is paused via /pause; resume before dispatching deposit reminders.",
+        }
+
+    dispatched: list[dict[str, Any]] = []
+    if decision.action == "approve":
+        eff_state = ledger.claim_effect(
+            run_id=card.run_id,
+            approval_id=card.approval_id,
+            effect_key="send_deposit_followup_reminder",
+            compensating_action="owner_manual_followup",
+        )
+        if eff_state != "already_committed":
+            reminder_text = (
+                f"مرحباً {card.customer_name}، تذكير لطيف بخصوص العربون للطلب/المرجع "
+                f"({card.existing_order_id or card.approval_id}) لتثبيت موعد التحضير بالفرن."
+            )
+            privacy = PseudonymService(ledger, engine.settings)
+            cust_chat = privacy.lookup_chat_id_by_ref("telegram", card.customer_phone)
+            if card.channel == "telegram" and cust_chat:
+                d_res = await gateway.send_telegram_text(
+                    SendTelegramTextRequest(
+                        chat_id=cust_chat,
+                        text=html.escape(reminder_text),
+                        thread_id=card.thread_id,
+                    )
+                )
+            else:
+                d_res = await gateway.send_text_message(
+                    SendWhatsAppTextRequest(
+                        to_phone=card.customer_phone or engine.settings.owner_whatsapp_number,
+                        body=reminder_text,
+                        thread_id=card.thread_id,
+                    )
+                )
+            dispatched.append(d_res)
+            ledger.mark_effect_committed(
+                approval_id=card.approval_id,
+                effect_key="send_deposit_followup_reminder",
+                external_id=str(d_res.get("message_id", card.approval_id)),
+                payload=d_res,
+            )
+        reply = f"✅ تم إرسال تذكير العربون للطلب {card.existing_order_id or card.approval_id}."
+        final_label = "معتمد وتم إرسال التذكير ✅"
+    else:
+        reply = f"❌ تم رفض/إلغاء متابعة العربون ({card.approval_id}). لم يتم مراسلة العميل."
+        final_label = "مرفوض ❌"
+
+    if rec.get("delivery_message_id") and rec.get("owner_target"):
+        await gateway.finalize_telegram_approval_card(
+            FinalizeTelegramCardRequest(
+                chat_id=str(rec["owner_target"]),
+                message_id=str(rec["delivery_message_id"]),
+                updated_html=render_finalized_card_html(card, final_label, decision.decided_by),
+                thread_id=card.thread_id,
+            )
+        )
+
+    ledger.append(
+        thread_id=card.thread_id,
+        run_id=card.run_id,
+        event_type="proactive_followup_decision",
+        actor=decision.decided_by,
+        payload={"approval_id": card.approval_id, "action": decision.action},
+    )
+    return True, {
+        "thread_id": card.thread_id,
+        "run_id": card.run_id,
+        "status": "completed",
+        "interrupted": False,
+        "execution_path": "PROACTIVE_FOLLOWUP_RESUMED",
+        "owner_decision": decision.model_dump(),
+        "customer_reply": reply,
+        "whatsapp_dispatches": dispatched,
+    }
 
 
 def _status_summary_ar(engine: MicroCraftWorkflowEngine, user_ref: str) -> str:

@@ -81,6 +81,13 @@ class Settings(BaseSettings):
     agent_max_cost_usd: float = Field(default=0.05, ge=0.001)
     agent_plan_rate_limit_per_min: int = Field(default=6, ge=1)
 
+    # Proactive Scheduler (C1)
+    proactive_scheduler_enabled: bool = Field(default=True)
+    proactive_digest_hour: int = Field(default=7, ge=0, le=23)
+    proactive_digest_minute: int = Field(default=30, ge=0, le=59)
+    proactive_followup_hours: float = Field(default=2.0, ge=0.05)
+    proactive_tick_interval_sec: float = Field(default=60.0, ge=0.1)
+
     # Demo & Privacy
     demo_mode: bool = Field(default=False)
     demo_owner_code: str = Field(default="")

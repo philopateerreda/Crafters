@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from typing import Any
 
@@ -226,6 +227,7 @@ class PlanExecutor:
         self.registry = registry
         self.broadcaster = broadcaster
         self.guard_chain = GuardChain(registry)
+        self.on_bom_deducted: Any = None
 
     async def execute_plan_steps(
         self,
@@ -774,6 +776,9 @@ class PlanExecutor:
                     external_id=order_id,
                     payload=ded_res,
                 )
+                if self.on_bom_deducted is not None:
+                    with contextlib.suppress(Exception):
+                        await self.on_bom_deducted(ded_res)
 
         if simulate_crash_after_effect == "deduct_inventory_bom":
             raise RuntimeError("Simulated crash after deduct_inventory_bom for D7 recovery test")

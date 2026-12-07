@@ -35,6 +35,7 @@ from src.config import PROJECT_ROOT, Settings, get_active_settings, set_active_s
 from src.graph.workflow import MicroCraftWorkflowEngine
 from src.mcp_servers.telegram_server import TelegramBackend, set_telegram_transport
 from src.observability.tracing import configure_observability, get_tracer, redact_secrets
+from src.scheduler import ProactiveScheduler
 
 logger = logging.getLogger(__name__)
 STATIC_CONSOLE_DIR = Path(__file__).resolve().parent / "static" / "console"
@@ -81,6 +82,12 @@ def create_app(
         registry.register(wa_adapter)
         registry.register(tg_adapter)
         poller = TelegramPoller(tg_adapter, settings, registry=registry)
+        scheduler = ProactiveScheduler(engine, settings)
+        registry.scheduler_trigger = scheduler.handle_command
+        engine.nodes.executor.on_bom_deducted = (
+            lambda ded: scheduler.low_stock_trigger(deduct_response=ded)
+        )
+        await scheduler.start()
 
         if (settings.telegram_bot_token or "").strip():
             if settings.telegram_mode.lower() == "webhook":
@@ -101,9 +108,11 @@ def create_app(
         application.state.whatsapp_adapter = wa_adapter
         application.state.telegram_adapter = tg_adapter
         application.state.telegram_poller = poller
+        application.state.scheduler = scheduler
         try:
             yield
         finally:
+            await scheduler.stop()
             await poller.stop()
             await engine.shutdown()
 
@@ -364,6 +373,10 @@ def create_app(
     async def resume_system(request: Request) -> dict[str, Any]:
         _engine(request).nodes.ledger.set_runtime_kv("system_paused", "false")
         return {"status": "ok", "system_paused": False}
+
+    @application.post("/api/scheduler/tick")
+    async def scheduler_tick(request: Request) -> dict[str, Any]:
+        return await request.app.state.scheduler.run_tick()
 
     @application.get("/api/catalog")
     async def get_catalog(request: Request) -> list[dict[str, Any]]:

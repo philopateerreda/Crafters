@@ -686,6 +686,9 @@ class AuditLedger:
             conn.commit()
 
     def get_or_create_runtime_kv(self, key: str, default_factory: Callable[[], str]) -> str:
+        existing = self.get_runtime_kv(key)
+        if existing is not None:
+            return existing
         with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
             row = conn.execute("SELECT value FROM runtime_kv WHERE key = ?", (key,)).fetchone()

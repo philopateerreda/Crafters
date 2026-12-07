@@ -47,7 +47,10 @@ class PseudonymService:
 
     def resolve_identity(self, channel: str, raw_chat_id: str) -> tuple[str, str]:
         """Return (pseudonymous_ref, thread_id) creating a vault record if absent."""
+        # Pre-compute salt & user ref inputs before acquiring BEGIN IMMEDIATE write lock
         lkey = self._lookup_key(channel, raw_chat_id)
+        user_salt = secrets.token_hex(16)
+        candidate_pref = self._compute_pseudonymous_ref(channel, raw_chat_id, user_salt)
         now_iso = datetime.now(UTC).isoformat()
         with contextlib.closing(self.ledger._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE;")
@@ -64,8 +67,7 @@ class PseudonymService:
                 conn.commit()
                 return pref, f"{channel}:{pref}"
 
-            user_salt = secrets.token_hex(16)
-            pref = self._compute_pseudonymous_ref(channel, raw_chat_id, user_salt)
+            pref = candidate_pref
             conn.execute(
                 """
                 INSERT INTO user_identity_vault (

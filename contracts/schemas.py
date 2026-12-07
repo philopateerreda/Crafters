@@ -256,6 +256,7 @@ class OwnerApprovalCard(BaseModel):
         "cancel_escalation",
         "complaint_escalation",
         "owner_ops_procurement",
+        "deposit_followup",
     ]
     customer_phone: str
     customer_name: str

@@ -1,6 +1,6 @@
 # MicroCraft Agent Eval Report (SCRIPTED)
 
-- **Timestamp:** 2026-12-07T17:54:17.401707+00:00
+- **Timestamp:** 2026-12-07T18:02:55.753045+00:00
 - **Dataset:** `adversarial_cases.jsonl+baseline` (24 cases)
 - **Overall Gate:** `PASS`
 
