@@ -35,11 +35,17 @@
 
 5. **3 Structurally Distinct Runtime Paths:**
    - Path 1 (`FAST_INQUIRY`): Fast inquiry (no HITL, read-only Menu/Zones MCP, 3 steps).
-   - Path 2 (`FULL_ORDER`): Voice/Text order + clarification loop + deterministic BOM/pricing/slot + idempotent Owner HITL + `interrupt()` + Approve/Edit/Reject + write MCPs (Sheets + Calendar + Arabic PDF Invoice + WhatsApp) + SHA-256 Audit Ledger.
+   - Path 2 (`FULL_ORDER`): Voice/Text order + clarification loop + Planner (`ORDER_BUILD` / `SLOT_SELECT` / `CONFIRM`) + deterministic BOM/pricing/slot skeleton (`fact_ledger`) + idempotent Owner HITL + `interrupt()` + Approve/Edit (`PlanPatch`)/Reject + dry-run + write `effects` MCPs (Sheets + Calendar + Arabic PDF Invoice + Telegram/WhatsApp) + read-back `VerificationReport` + SHA-256 Audit Ledger.
    - Path 3 (`OWNER_OPS`): Owner command skipping customer extraction, aggregating confirmed orders + BOM shortages, drafting procurement list -> Owner HITL -> dispatch.
 
-6. **Tooling, Privacy & Hygiene:**
-   - Every external integration (Sheets, Calendar, Invoice PDF, WhatsApp) is a real FastMCP server backed by real API clients, with clean env config and an isolated `LOCAL_FALLBACK=true` SQLite/local mode for offline/demo resilience.
+6. **Planner/Executor Containment & Proactive Scheduler (Phase 2 Extensions):**
+   - **Untrusted Planner Boundary:** `GeminiPlanner` / `DeterministicPlanner` emits typed `AgentPlan` proposals using ONLY phase-scoped read/compute tools (`PHASE_TOOL_MAP`) validated by `PlanValidator`, `GuardChain`, and the deterministic mandatory skeleton (`PlanExecutor`). Planners NEVER invoke write tools directly.
+   - **Numeric Grounding & Idempotent Effects:** Customer-facing prices/fees/dates must verify against active (non-superseded) `fact_ledger` entries (`verify_numeric_grounding`). Approved external writes execute solely through `effects` idempotency keys after `DryRunReport` passes and `/pause` is inactive.
+   - **Primary Channel & Privacy:** Telegram (`src/channels/telegram.py`) is the primary conversational/HITL channel (polling default + optional webhook) using salted HMAC `user_identity_vault` pseudonyms and `/forget`; WhatsApp (`src/channels/whatsapp.py`) stays a secondary adapter. Both share the exact LangGraph pipeline via `handle_inbound`.
+   - **Proactive Autonomy (`src/scheduler/proactive.py`):** Bounded `Asia/Amman` digest (`07:30`), >=2h unpaid deposit follow-ups (`deposit_followup` HITL cards), and reactive BOM low-stock procurement drafts (`owner_ops_procurement` HITL cards) respect `/pause` and NEVER auto-send unapproved commitments or supplier writes.
+
+7. **Tooling, Privacy & Hygiene:**
+   - Every external integration (Telegram, Sheets, Calendar, Invoice PDF, WhatsApp) is a real FastMCP server backed by real API clients, with clean env config and an isolated `LOCAL_FALLBACK=true` SQLite/local mode clearly labeled `mirror` when keys are absent.
    - Zero stubs (`TODO`, `pass`, `NotImplementedError`) in production code.
    - Zero hardcoded real secrets or real PII. Only synthetic Jordanian phone numbers (`0790000001`–`0790000999`).
-   - Dual-Ingress Parity: WhatsApp webhook, FastAPI Judge Console (`/console`), and CLI (`scripts/cli_console.py`) all execute the exact same LangGraph pipeline.
+   - Dual-Ingress Parity: Telegram, WhatsApp webhook, FastAPI Judge Console (`/console`), and CLI (`scripts/cli_console.py`) all execute the exact same LangGraph pipeline.

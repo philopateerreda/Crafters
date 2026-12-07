@@ -64,3 +64,13 @@
 - [x] Gate 6: Live HTTP/Browser smoke test on `http://localhost:8000/console` (3 paths + HITL Approve + non-empty Arabic PDF)
 - [x] Gate 7: `docker compose config` (exit 0)
 - [x] Gate 8: Every checkbox in `TASK_CHECKLIST.md` verified `[x]`
+
+---
+
+## Phase 2 Upgrade Checklist (RoboCraft 2.0.0)
+- [x] **Phase A:** Channel abstraction (`src/channels/`), Telegram primary (polling + webhook + `MockTransport`), `telegram_server.py` FastMCP, HITL card edit loop (`ForceReply`), `user_identity_vault` & `/forget`, token redaction, `telegram_sim.py`.
+- [x] **Phase B:** Core normalizer/scheduler/BOM/allergy fixes, `src/agent/` planner/executor trust boundary (`PhaseToolMap`, `PlanValidator`, `GuardChain`, mandatory skeleton, `fact_ledger`, `DryRunReport`, `effects`, `VerificationReport`, `WatchdogTracker`, `PlanPatch`, provenance XML), SSE `/api/trace/{thread_id}`, XSS-safe Console + audio file upload, `evals/run_agent_eval.py`.
+- [x] **Phase C:** Proactive scheduler (`daily_owner_digest` 07:30 Amman, >=2h `deposit_followup` HITL cards, reactive `low_stock_trigger`), `/pause` kill switch, `/digest_now` & `/followups_now`.
+- [x] **Phase D:** `unseen_v2.jsonl` (64 cases) & placeholder holdout, `scripts/check_consistency.py` (5-run stability), `tests/test_phase_d_robustness.py` (circuit breaker, slot race compensation, lossless compaction, rate limits, crash-recovery drill).
+- [x] **Phase E:** `scripts/preflight.py`, cold-start `README.md`, `DEPLOY.md`, `QUICK_CHECK_RUNBOOK.md`, `CODE_TOUR.md`, `THREAT_MODEL.md`, updated `TECHNICAL_BRIEF.md`, `DATA_SOURCE_DECLARATION.md`, `DECISIONS.md` (`F8` ADR), `AGENTS.md`.
+- [ ] **Phase F:** Final `run_agent_eval` (`--mode scripted` & `--mode live --max-cost`), full gates verification, F10 Cold-Start Drill, tag `phase-f-green` and push `phase2-upgrade`.

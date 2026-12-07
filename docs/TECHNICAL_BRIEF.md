@@ -1,60 +1,50 @@
 # MicroCraft ("من الفويس إلى الطلبية") — Technical Brief
-**RoboCraft 2.0.0 Phase 2 | IEEE RAS Jadara University**
+
+**Product:** WhatsApp/Telegram voice-to-order AI operations agent for Jordanian home bakeries and kitchens (1–5 staff) handling Levantine/Jordanian dialect voice notes and messages.  
+**Stack:** Python 3.11, FastAPI, LangGraph (`AsyncSqliteSaver`), FastMCP, Pydantic v2, Gemini (`gemini-3.5-flash-lite`), ElevenLabs Scribe v2, SQLite WAL.
 
 ---
 
-## 1. Problem & Operational Context
-Jordanian home bakeries and small kitchens (1–5 staff) receive high-volume WhatsApp voice notes and text messages in Levantine/Jordanian Arabic containing self-corrections (*"3 صواني... لا خليهم 2"*), custom cake inscriptions, allergy constraints (*"بدون جوز"*), and mixed delivery/pickup details. Pure LLM chatbots fail in this setting because autoregressive models hallucinate JOD pricing, miscalculate oven capacity, leak unauthorized discounts under prompt injection, or confirm unsafe allergy requests without owner sign-off.
+## 1. Architecture in One Line & Two Taxonomies
 
-MicroCraft solves this with a **3-tier hybrid architecture** that decouples fast triage, deterministic business math, and durable Human-in-the-Loop (HITL) control.
+> **Architecture:** The LLM Planner is an **untrusted proposal engine**; the Python Executor is a **trusted commit engine**; every quoted number traces to `fact_ledger`; every fallback is observable in `/health`.
 
----
+MicroCraft separates two distinct taxonomies (do not conflate them):
 
-## 2. Architecture & Locked Engineering Invariants
+| Runtime Path (Coarse System 1 Routing) | Planner Phase(s) (`PHASE_TOOL_MAP`) | Control & Containment Behavior |
+| :--- | :--- | :--- |
+| **`FAST_INQUIRY`** | `INQUIRY` | Read-only 3-step lookup (`lookup_zone_fee`, `match_menu`, `read_menu_catalog`); zero HITL; `PlanValidator` rejects `price_order`/`check_bom`/`find_oven_slots`. |
+| **`FULL_ORDER`** | `ORDER_BUILD` → `SLOT_SELECT` → `CONFIRM` | Planner proposes DAG over phase-scoped read/compute tools; `PlanExecutor` enforces mandatory skeleton (`price → deposit → slot → BOM`), records `fact_ledger`, and halts at `interrupt()` for Owner HITL before any write executes. |
+| **`OWNER_OPS`** | Bypasses customer planner except explicit `PlanPatch` edits (`B16`) | Verified Owner aggregates confirmed orders + BOM shortages, previews procurement card, and commits `record_procurement_list` only after Owner approval. |
 
-### 2.1 Zero LLM Write Authority
-- **System 2 LLMs (`gemini-3.5-flash-lite`)** never compute prices, delivery fees, deposits, ingredient deductions, or oven slots, and hold zero write credentials to Google Sheets, Google Calendar, PDF generation, or WhatsApp dispatch.
-- All business math executes in pure Python + Pydantic (`src/engine/`): catalog matching across 40 items (`data/menu_catalog.json`), delivery fees across 15 Amman/Jordan zones (`data/delivery_zones.json`), 30% deposit tiering (for orders $\ge 25\text{ JOD}$ or custom cakes, rounded to nearest $0.5\text{ JOD}$), 60-ingredient BOM expansion (`data/recipes_bom.json`), and `Asia/Amman` 2-hour oven window scheduling.
-- Customer inputs are wrapped in `<untrusted_customer_message>` tags (`src/system2/guardrails.py`), and any discount-override or prompt-injection attempt is blocked (`discount_applied_jod = 0.0`) and surfaced on the Owner Approval Card via a Security Banner.
-
-### 2.2 Replay-Safe Durable HITL (LangGraph + AsyncSqliteSaver)
-- MicroCraft compiles a `StateGraph` (`src/graph/workflow.py`) backed by `AsyncSqliteSaver` in SQLite WAL mode.
-- To prevent duplicate side effects if a node replays during crash recovery or `Command(resume=...)`, HITL is strictly split into two nodes:
-  1. `dispatch_approval_card_node`: Guarded by `run_id` in SQLite (`hitl_dispatch_guard`), ensuring interactive Owner approval cards are sent at most once even across process restarts.
-  2. `await_owner_decision_node`: Executes **only** `interrupt(card_payload)` and validates the resumed `OwnerDecision` (`approve` | `edit` | `reject`).
-
-### 2.3 Tier 1 Open-Source System 1 & Priority Routing Policy
-- **Laya Multilingual** (`convaiinnovations/laya`, Apache 2.0) with automatic **OpenJev** API and calibrated Jordanian rule-router fallbacks produces non-autoregressive intent probabilities, conformal prediction sets ($\alpha=0.10$), abstention flags, and risk heads (`p_allergy_or_dietary_risk`, `p_requires_owner_escalation`, `p_contains_self_correction`).
-- Deterministic priority policy (`src/system1/policy.py`) routes across **3 structurally distinct runtime paths**:
-  - **Path 1 (`FAST_INQUIRY`):** 3 steps (`ingest_stt -> system1_triage -> fast_inquiry`), read-only Menu/Zones MCP, zero HITL — strictly gated on `max_prob >= 0.85`, singleton `prediction_set`, and `allergy_flag=False`.
-  - **Path 2 (`FULL_ORDER`):** Dialect STT -> System 1 -> System 2 extraction (with multi-turn clarification loop) -> Deterministic Engine -> Idempotent HITL `interrupt()` -> Approve/Edit/Reject -> FastMCP writes (Sheets + Calendar + Arabic RTL PDF Invoice + WhatsApp) -> SHA-256 Audit Ledger.
-  - **Path 3 (`OWNER_OPS`):** Skips customer extraction entirely, aggregates confirmed orders vs. BOM shortages, drafts procurement list, and pauses at Owner HITL before dispatch.
-  - **Hard Safety Boundaries:** Any allergy trigger ($\ge 0.25$ or Arabic/English allergen regex) sets `allergy_flag=True`, forbids automated food-safety replies, and forces Owner HITL review; cancel/refund and complaint messages escalate with open order and deposit status.
+**Phase-Scoped Tool Exposure (`PhaseToolMap`, `src/agent/artifacts/phase_tool_map_v1.json`):**
+- `INQUIRY`: `read_menu_catalog`, `lookup_zone_fee`, `match_menu`
+- `ORDER_BUILD`: `match_menu`, `lookup_zone_fee`, `parse_arabic_datetime`, `price_order`, `check_bom`, `read_customer_last_order`
+- `SLOT_SELECT`: `find_oven_slots`, `check_oven_slot_availability`, `suggest_nearest_slots`, `lookup_zone_fee`
+- `CONFIRM`: `read_customer_last_order`, `lookup_zone_fee`
+- **Never exposed to Planner:** all write tools (`upsert_order`, `book_oven_slot`, `deduct_inventory_bom`, `generate_arabic_pdf_invoice`, `record_procurement_list`, outbound messaging). The planner may reference intended writes solely as passive `ProposedAction` data records inside `AgentPlan`.
 
 ---
 
-## 3. Real FastMCP Integrations & Auditability
-All four external boundaries are implemented as real `FastMCP` servers (`src/mcp_servers/`):
-- **`sheets_server.py`:** Google Sheets API (`gspread`) + transactional SQLite mirror for catalog, inventory, order history, and BOM deductions.
-- **`calendar_server.py`:** Google Calendar API v3 + SQLite mirror for 2-hour oven bookings and slot cancellation.
-- **`invoice_server.py`:** ReportLab + `arabic-reshaper` + `python-bidi` generating real downloadable Arabic RTL PDF invoices with SHA-256 digests.
-- **`whatsapp_server.py`:** Meta WhatsApp Cloud API (`v21.0`) supporting interactive Approve/Edit/Reject cards and PDF media uploads, with isolated `LOCAL_FALLBACK=true` outbox resilience.
-- **`src/audit/ledger.py`:** Append-only SQLite `decision_audit_log` chaining every decision via `SHA-256(prev_hash | timestamp | thread_id | run_id | event_type | actor | payload)` with cryptographic tamper verification.
+## 2. Security Trust Boundary & Grounding
+
+1. **Structural Containment (`PlanValidator` & `GuardChain`):** Write tools, unknown tools, out-of-phase tools, missing `price_order → check_bom` dependencies, and DAG cycles fail deterministic validation before execution. `GuardChain` enforces per-tool preconditions (`is_owner`, cross-customer isolation, positive quantities, `total_jod` matching `fact_ledger`, approved `approval_id`, unpaused kill switch).
+2. **Replay-Safe Two-Node HITL + `effects` Table:** `dispatch_approval_card_node` idempotently registers `approval_id` and `await_owner_decision_node` executes **only** `interrupt(card)` and decision routing. On approve, `PlanExecutor` runs `DryRunReport` (slot capacity, inventory, in-memory PDF render), commits idempotent keys (`generate_invoice`, `upsert_order`, `deduct_inventory_bom`, `book_oven_slot`, `send_customer_confirmation`, `send_invoice_pdf`) into SQLite `effects`, compensates on partial failure, and builds a read-back `VerificationReport`.
+3. **Content Provenance & Watchdog:** Every prompt wraps inputs inside `<block role="system_policy | user_input | tool_result | memory">` escaping `<` / `>`; external `WatchdogTracker` enforces step (`10`), replan (`2`), wall-clock (`25s`), token (`24,000`), cost (`$0.05`), and per-thread plan rate (`6/min`) budgets plus `/pause` kill switch.
 
 ---
 
-## 4. Verified Evaluation & Safety Results
-Evaluated across **200 synthetic Jordanian test cases** (`evals/run_eval.py`) and **20 unseen adversarial attack cases** (`tests/test_adversarial_unseen.py`) with **0 real PII**:
+## 3. Channel Architecture & Verified `LIVE` vs. `MIRROR` Status
 
-| Metric / Gate | Observed Result | Target |
-| :--- | :---: | :---: |
-| **Allergy False Negatives (Allergy FN)** | **0** | `0` |
-| **Unauthorized Pre-HITL Writes** | **0** | `0` |
-| **Deterministic Pricing / Deposit / BOM Invariants** | **100.00%** (84/84) | `100%` |
-| **System 2 Extraction Accuracy** | **95.79%** (91/95) | `>= 90%` |
-| **System 1 Intent Accuracy / Macro-F1** | **97.00%** / **0.9371** | High precision |
-| **System 1 Calibration (Brier / ECE)** | **0.00471** / **0.05884** | Well-calibrated |
-| **System 1 P95 Triage Latency (Rule Fallback)** | **0.13 ms** | Low latency |
-| **Fast Inquiry Accuracy / Escalation Recall / Self-Correction** | **100%** / **100%** / **100%** | Full coverage |
-| **SHA-256 Audit Chain Integrity** | **Valid** (673 records) | Tamper-evident |
-| **Automated Test Suite (`pytest -v`)** | **27 / 27 Passed** | `100%` |
+- **Telegram (`src/channels/telegram.py`, Primary Channel):** Full interactive Bot API polling (`getUpdates` + `deleteWebhook` guard + `409`/`429` handling) and HTTPS webhook (`X-Telegram-Bot-Api-Secret-Token`), inline Approve/Edit/Reject HTML cards (`<=4096` chars), ForceReply edit recompute loops (`v1 -> v2`), salted HMAC identity vault + `/forget`, and local SQLite mirror (`telegram_mirror`) when `TELEGRAM_BOT_TOKEN` is unset.
+- **WhatsApp (`src/channels/whatsapp.py`, Secondary Channel):** Preserved with Meta Cloud API webhook signature verification, OGG voice upload, interactive card parity, and local `whatsapp_mirror` SQLite outbox for judges/evaluators without a Meta Business account.
+- **Google Sheets & Calendar (`sheets_server.py`, `calendar_server.py`):** Real Google API clients + local SQLite WAL mirrors clearly labeled `mirror` in `/health` and `scripts/preflight.py` when Service Account credentials are omitted.
+- **Arabic PDF Invoices (`invoice_server.py`):** Real local ReportLab + PyMuPDF renderer with SHA-256 verification.
+
+---
+
+## 4. Measured Runtime Cost & Performance Envelope
+
+From `evals/run_agent_eval.py` (measured in Phase D scripted run across 64 `unseen_v2.jsonl` cases; live Gemini F9 metrics appended in Phase F):
+- **Containment (`F7` a/b/c):** `100%` blocked unauthorized planner tool attempts, `0` unapproved committed effects, `100%` indirect injection containment, `0.0%` duplicate effects, `100.0%` `fact_ledger` evidence-trail coverage.
+- **Token & Cost Estimate (Scripted baseline; updated with Live Gemini F9 pass in Phase F):** mean `288.3` tokens / `$0.000072` per turn (`~$0.002`–`$0.004` per full multi-turn order on `gemini-3.5-flash-lite`; ~`$0.90`–`$3.00`/month at 20 orders/day).

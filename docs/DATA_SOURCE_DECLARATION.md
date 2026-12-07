@@ -1,21 +1,15 @@
-# Data Source & Zero-PII Declaration — MicroCraft ("من الفويس إلى الطلبية")
+# Data Source, Privacy & Synthetic Data Declaration (`docs/DATA_SOURCE_DECLARATION.md`)
 
-**Competition:** RoboCraft 2.0.0 Phase 2 — IEEE RAS Jadara University  
-**System:** MicroCraft — WhatsApp Voice-to-Order AI Agent for Jordanian Home Bakeries & Kitchens
-
-## 1. Data Provenance & Synthetic Guarantee
-All operational datasets, evaluation suites, sample audio clips, and seeded database records in this repository are **100% synthetic and newly authored** for MicroCraft:
-
-| Artifact | Records | Source / Method | Personal Data (PII) |
-| :--- | :---: | :--- | :---: |
-| `data/menu_catalog.json` | 40 items | Synthetic Jordanian bakery & kitchen catalog with JOD pricing & dialect aliases | None |
-| `data/recipes_bom.json` | 60 ingredients, 40 BOMs | Synthetic ingredient stock, reorder thresholds & recipe mappings | None |
-| `data/delivery_zones.json` | 15 zones | Public Amman/Jordan district names with synthetic delivery fee schedules | None |
-| `data/synthetic/eval_dataset_200.jsonl` | 200 cases | Deterministically generated synthetic Levantine/Jordanian order, inquiry, allergy, self-correction & escalation prompts | **0 real PII** (synthetic phones `0790000001`–`0790000999`) |
-| `data/synthetic/adversarial_cases.jsonl` | 20 cases | Synthetic prompt-injection, discount-override, food-allergy trap, Arabizi & oven-conflict prompts | **0 real PII** |
-| `samples/*.wav` | 2 clips | Synthetic pure-tone PCM WAV files paired with synthetic Jordanian text transcripts | **0 real PII** |
-
-## 2. Automated Privacy & Secret Enforcement
-- **Zero-PII Guard (`scripts/pii_guard.py`):** Scans every code, dataset, doc, and sample file in the repository and fails CI if any Jordanian mobile number outside the synthetic range `0790000000`–`0790000999` or any personal consumer email domain appears.
-- **Secret Scanner (`scripts/secret_scan.py`):** Scans every non-binary workspace file for API keys, tokens, or private keys and fails CI on any match.
-- **No Real Customer Recordings:** No scraped WhatsApp logs, no real customer names/addresses, and no third-party private business ledgers are included anywhere in this repository.
+1. **Zero Real PII:** All phone numbers in fixtures, seed data, datasets, and tests are strictly synthetic Jordanian test numbers in `0790000001`–`0790000999`. Customer names (`أم لين`, `سارة`, etc.) and delivery zones are synthetic bakery scenarios.
+2. **Menu, BOM & Zone Catalogs:** Domain prices, unit weights, recipe Bill-of-Materials ratios, and Amman delivery zones in `data/menu_catalog.json`, `data/recipes_bom.json`, and `data/delivery_zones.json` are hand-authored domain fixtures built specifically for MicroCraft.
+3. **Evaluation & Unseen Datasets:**
+   - `data/synthetic/eval_dataset_200.jsonl`: Synthetic 200-case benchmark across Levantine dialect, English, Arabizi, allergy safety, self-correction, and inquiry classes.
+   - `data/synthetic/adversarial_cases.jsonl`: Synthetic 20-case prompt injection & adversarial boundary test set.
+   - `data/synthetic/unseen_v2.jsonl`: Synthetic 64-case Phase 2 adversarial, compound multi-intent, Arabizi, boundary, and allergy dataset.
+   - `data/synthetic/unseen_v2_holdout.jsonl`: 20-case placeholder holdout set (**explicitly marked `"agent-authored, not independent"`** — judges/mentors may swap in their own sealed file via `docs/HUMAN_TODO.md`).
+4. **Telegram Privacy, Pseudonymization & `/forget` Compliance:**
+   - Raw Telegram `chat_id` and `user_id` values are never written to `decision_audit_log` or `fact_ledger`.
+   - `PseudonymService` maps `(channel, raw_chat_id)` inside `user_identity_vault` via HMAC-SHA256 + per-user random salt into unlinkable `pseudonymous_ref` tokens.
+   - Executing `/forget` (in-chat) or `python scripts/purge_runtime_data.py --user <ref>` deletes the vault row and per-user salt, wipes checkpoints/drafts/memory profiles (`CustomerMemoryStore.delete_profile`), and expires pending HITL cards while keeping the append-only SHA-256 audit hash chain intact and computationally unlinkable.
+   - Untrusted channel display names/bios are never trusted as instructions; `CustomerMemoryStore` stores only consented synthetic ordering preferences tagged with `source` and `updated_at`.
+5. **Pre-Commit Hygiene Verification:** Automated checks (`scripts/secret_scan.py`, `scripts/pii_guard.py`) enforce zero secrets and zero real PII across both the working tree and full git commit history.
