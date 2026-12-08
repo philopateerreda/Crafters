@@ -110,10 +110,19 @@ class System1Router:
             backend="laya",
         )
 
-    def _classify_with_openjev(self, text: str) -> System1TriageResult | None:
+    def _classify_with_openjev(
+        self, text: str, draft_context: dict[str, Any] | None = None
+    ) -> System1TriageResult | None:
         if not self.settings.openjev_api_key or self.settings.system1_backend == "rule":
             return None
         t0 = time.perf_counter()
+        state_text = text
+        if draft_context and draft_context.get("has_active_draft"):
+            awaiting = draft_context.get("awaiting_slot") or ""
+            missing = ",".join(draft_context.get("missing_slots") or [])
+            state_text = (
+                f"[active_order_draft awaiting={awaiting} missing={missing}] {text}"
+            )
         criteria = {
             "new_order": "Customer placing a new bakery or kitchen order",
             "edit_existing_order": "Customer modifying an already placed order",
@@ -126,7 +135,7 @@ class System1Router:
         }
         payload = {
             "model": self.settings.openjev_model,
-            "state": text,
+            "state": state_text,
             "questions": {
                 "intent": {"type": "choice", "criteria": criteria},
                 "allergy_risk": {
@@ -188,7 +197,9 @@ class System1Router:
             }
         )
 
-    def _classify_with_arabic_rules(self, text: str) -> System1TriageResult:
+    def _classify_with_arabic_rules(
+        self, text: str, draft_context: dict[str, Any] | None = None
+    ) -> System1TriageResult:
         """Calibrated non-autoregressive Jordanian/Levantine + Arabizi router."""
         t0 = time.perf_counter()
         norm = normalize_arabic(text)
@@ -302,20 +313,35 @@ class System1Router:
             "قديش",
             "بكم",
             "كم سعر",
+            "كم التوصيل",
             "بتوصلوا",
             "في توصيل",
             "التوصيل",
             "شو عندكم",
             "عندكم",
+            "في عندكم",
+            "بتعملوا",
+            "هل يوجد",
             "قائمه الاسعار",
             "how much",
             "price",
+            "prices",
+            "menu",
+            "do you have",
             "deliver to",
+            "is delivery",
             "2adeish",
             "bkm",
         ]
         order_verb_markers = [
             "بدي",
+            "بدنا",
+            "عاوز",
+            "عاوزه",
+            "عاوزها",
+            "اريد",
+            "محتاج",
+            "محتاجه",
             "ابعتولي",
             "احجزولي",
             "اطلب",
@@ -329,6 +355,14 @@ class System1Router:
             "حط السعر",
             "bedi",
             "biddi",
+            "baddi",
+            "3ayez",
+            "3awza",
+            "i want",
+            "i'd like",
+            "would like",
+            "can i get",
+            "can i order",
             "order",
             "واكتبولي",
         ]
@@ -378,11 +412,27 @@ class System1Router:
             "ساوردو",
             "تشيز",
             "تيراميسو",
+            "حلويات",
             "cake",
             "knafeh",
             "kunafa",
             "maamoul",
             "mansaf",
+            "vanilla",
+            "chocolate",
+            "red velvet",
+            "pistachio",
+            "lotus",
+            "cheesecake",
+            "tiramisu",
+            "brownies",
+            "baklava",
+            "harissa",
+            "warbat",
+            "sweets",
+            "dessert",
+            "pastries",
+            "sourdough",
         ]
         has_product = any(p in norm or p in raw_lower for p in product_markers)
         if has_order_verb and has_product:
@@ -392,8 +442,18 @@ class System1Router:
         elif has_product and not has_inquiry:
             logits["new_order"] += 2.2
 
+        # Active draft boosts slot-fill fragments toward new_order unless explicit inquiry/cancel/complaint
+        if (
+            draft_context
+            and draft_context.get("has_active_draft")
+            and not has_inquiry
+            and not has_complaint_or_cancel
+            and logits["owner_ops_command"] < 1.0
+        ):
+            logits["new_order"] += 3.2
+
         # Pure greetings / chitchat / out-of-scope
-        chitchat_markers = [
+        chitchat_ar_markers = [
             "مرحبا",
             "اهلا",
             "السلام عليكم",
@@ -406,23 +466,32 @@ class System1Router:
             "مباراه",
             "رياضه",
             "سياسه",
-            "hello",
-            "hi",
-            "thanks",
         ]
+        chitchat_en_re = re.compile(
+            r"\b(?:hello|hi|hey|thanks|thank\s+you|good\s+(?:morning|evening|afternoon)|weather)\b",
+            re.IGNORECASE,
+        )
+        has_chitchat = any(m in norm for m in chitchat_ar_markers) or bool(chitchat_en_re.search(raw_lower))
         if (
-            any(m in norm or m in raw_lower for m in chitchat_markers)
+            has_chitchat
             and not has_product
             and not has_inquiry
             and not has_order_verb
+            and not (draft_context and draft_context.get("has_active_draft"))
             and logits["cancel_or_refund"] < 1.0
             and logits["complaint_or_issue"] < 1.0
             and logits["owner_ops_command"] < 1.0
         ):
-            logits["out_of_scope_or_chitchat"] += 4.0
+            logits["out_of_scope_or_chitchat"] += 4.2
 
-        # Very short/vague input boosts uncertainty
-        if len(norm.split()) <= 2 and not has_product and not has_inquiry:
+        # Very short/vague input boosts uncertainty (only when no active draft)
+        if (
+            not (draft_context and draft_context.get("has_active_draft"))
+            and len(norm.split()) <= 2
+            and not has_product
+            and not has_inquiry
+            and not has_chitchat
+        ):
             logits["out_of_scope_or_chitchat"] += 1.2
             logits["new_order"] += 0.8
 
@@ -500,18 +569,20 @@ class System1Router:
             allergy_triggers=allergy_triggers,
         )
 
-    def classify(self, text: str) -> System1TriageResult:
+    def classify(
+        self, text: str, draft_context: dict[str, Any] | None = None
+    ) -> System1TriageResult:
         """Run System 1 non-autoregressive triage with strict live-mode enforcement."""
         if self.settings.system1_backend in {"auto", "laya"}:
             res = self._classify_with_laya(text)
             if res is not None:
                 return res
         if self.settings.system1_backend in {"auto", "openjev"}:
-            res = self._classify_with_openjev(text)
+            res = self._classify_with_openjev(text, draft_context=draft_context)
             if res is not None:
                 return res
         if (self.settings.strict_live_ai or not self.settings.local_fallback) and self.settings.system1_backend != "rule":
             raise RuntimeError(
                 "System 1 live backend (Laya/OpenJev) failed or has no API key while STRICT_LIVE_AI=true / LOCAL_FALLBACK=false."
             )
-        return self._classify_with_arabic_rules(text)
+        return self._classify_with_arabic_rules(text, draft_context=draft_context)

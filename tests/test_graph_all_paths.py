@@ -70,7 +70,7 @@ async def test_path2_canonical_voice_clarification_then_approve(tmp_path: Path) 
             thread_id="path2-voice-001",
             customer_phone="0790000010",
             customer_name="أم لين",
-            text="توصيل على عبدون لو سمحتوا",
+            text="توصيل على عبدون شارع 10 عمارة 5 لو سمحتوا",
         )
         assert t2["interrupted"] is True
         assert t2["pricing"]["total_jod"] == 35.5
@@ -100,7 +100,7 @@ async def test_path2_hitl_edit_and_reject_branches(tmp_path: Path) -> None:
             thread_id="path2-edit-001",
             customer_phone="0790000014",
             customer_name="دانا",
-            text="بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون",
+            text="بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون شارع 10 عمارة 5",
         )
         assert res["interrupted"] is True
         res_edit = await engine.resume_hitl(
@@ -121,7 +121,7 @@ async def test_path2_hitl_edit_and_reject_branches(tmp_path: Path) -> None:
             thread_id="path2-reject-001",
             customer_phone="0790000015",
             customer_name="طارق",
-            text="بدي صينية كنافة بكرا العصر توصيل طبربور",
+            text="بدي صينية كنافة بكرا العصر توصيل طبربور شارع 10 عمارة 5",
         )
         assert res2["interrupted"] is True
         res_rej = await engine.resume_hitl(
@@ -146,7 +146,7 @@ async def test_path2_self_correction_and_repeat_allergy(tmp_path: Path) -> None:
             thread_id="self-corr-001",
             customer_phone="0790000012",
             customer_name="رنا",
-            text="بدي 3 صواني كنافة... لا خليهم 2، وزيدلي كيلو معمول بالتمر لبكرا العصر توصيل طبربور",
+            text="بدي 3 صواني كنافة... لا خليهم 2، وزيدلي كيلو معمول بالتمر لبكرا العصر توصيل طبربور شارع 10 عمارة 5",
         )
         assert sc["interrupted"] is True
         assert sc["extraction_result"]["self_correction_resolved"] is True

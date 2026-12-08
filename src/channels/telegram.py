@@ -58,6 +58,13 @@ class TelegramAdapter:
     def _get_chat_lock(self, chat_id: str) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_id)
         if lock is None:
+            if len(self._chat_locks) > 128:
+                for key in [
+                    k
+                    for k, candidate in self._chat_locks.items()
+                    if not candidate.locked() and not getattr(candidate, "_waiters", None)
+                ][:64]:
+                    self._chat_locks.pop(key, None)
             lock = asyncio.Lock()
             self._chat_locks[chat_id] = lock
         return lock

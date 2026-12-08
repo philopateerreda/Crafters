@@ -113,6 +113,7 @@ class GenerateInvoiceRequest(BaseModel):
     customer_phone: str
     delivery_mode: DeliveryMode
     delivery_zone: str | None = None
+    delivery_address: str | None = None
     scheduled_slot_start: str
     lines: list[MatchedOrderLine]
     pricing: PricingBreakdown

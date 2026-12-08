@@ -288,7 +288,10 @@
     els.pathBadge.textContent = res.execution_path || res.status || "READY";
     els.pathBadge.className = `tag ${res.interrupted ? "tag-warn" : "tag-info"}`;
 
-    if (res.clarification_needed) {
+    const missingFields = (res.extraction_result && res.extraction_result.missing_fields) || [];
+    const needsDeliveryChoice =
+      missingFields.includes("delivery_mode") || missingFields.includes("delivery_zone");
+    if (res.clarification_needed && needsDeliveryChoice) {
       els.quickFollowupBar.classList.remove("hidden");
     } else {
       els.quickFollowupBar.classList.add("hidden");
@@ -778,8 +781,14 @@
     renderHitlCard({ interrupted: false });
   });
 
-  els.quickAbdounBtn.addEventListener("click", () => sendConsoleMessage("توصيل على عبدون"));
-  els.quickPickupBtn.addEventListener("click", () => sendConsoleMessage("استلام من المطبخ"));
+  els.quickAbdounBtn.addEventListener("click", () => {
+    els.quickFollowupBar.classList.add("hidden");
+    sendConsoleMessage("توصيل على عبدون");
+  });
+  els.quickPickupBtn.addEventListener("click", () => {
+    els.quickFollowupBar.classList.add("hidden");
+    sendConsoleMessage("استلام من المطبخ");
+  });
 
   els.verifyAuditBtn.addEventListener("click", async () => {
     try {

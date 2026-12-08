@@ -70,6 +70,38 @@ class OvenScheduler:
         date_norm = normalize_arabic(date_raw or "")
         time_norm = normalize_arabic(time_raw or "")
 
+        # Resolve relative lead-time expressions first ("بعد ساعة", "بعد ساعتين", "in 1 hour")
+        combined_time = f"{date_norm} {time_norm}".strip()
+        combined_raw_low = f"{raw_date_digits} {raw_time_digits}".lower()
+        rel_hours: float | None = None
+        rel_ar = re.search(
+            r"(?:بعد|خلال)\s*(?:(ساعتين)|(ساعه)|(نص\s*ساعه|نصف\s*ساعه)|(\d+)\s*(?:ساعه|ساعات))",
+            combined_time,
+        )
+        if rel_ar:
+            if rel_ar.group(1):
+                rel_hours = 2.0
+            elif rel_ar.group(2):
+                rel_hours = 1.0
+            elif rel_ar.group(3):
+                rel_hours = 0.5
+            elif rel_ar.group(4):
+                rel_hours = float(rel_ar.group(4))
+        else:
+            rel_en = re.search(r"\bin\s+(?:(an?|one)|(two)|(\d+(?:\.\d+)?))\s+hours?\b", combined_raw_low)
+            if rel_en:
+                if rel_en.group(1):
+                    rel_hours = 1.0
+                elif rel_en.group(2):
+                    rel_hours = 2.0
+                elif rel_en.group(3):
+                    rel_hours = float(rel_en.group(3))
+
+        if rel_hours is not None:
+            slot_start = (now + timedelta(hours=rel_hours)).replace(second=0, microsecond=0)
+            slot_end = slot_start + timedelta(hours=2)
+            return slot_start, slot_end
+
         # Resolve target date (check ISO YYYY-MM-DD before punctuation stripping)
         target_date = (now + timedelta(days=1)).date()  # sensible bakery default: tomorrow
         iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", raw_date_digits)
@@ -93,8 +125,6 @@ class OvenScheduler:
 
         # Resolve 2-hour window start hour (check HH:MM before punctuation stripping)
         slot_hour = 16  # Default: العصر 16:00-18:00
-        combined_time = f"{date_norm} {time_norm}".strip()
-        combined_raw_low = f"{raw_date_digits} {raw_time_digits}".lower()
         is_explicit_am = any(
             m in combined_time or m in combined_raw_low
             for m in ("صباح", "الصبح", "morning", " am")

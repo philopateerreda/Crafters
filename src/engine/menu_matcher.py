@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from rapidfuzz import fuzz
@@ -14,6 +15,7 @@ from contracts.schemas import (
     MatchedOrderLine,
     MenuCatalogItem,
 )
+from src.engine.money import quantize_jod, to_decimal
 
 DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 PUNCT_RE = re.compile(r"[^\w\s\u0600-\u06FF]")
@@ -38,8 +40,9 @@ WHOLE_WORD_REPLACEMENTS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+@lru_cache(maxsize=4096)
 def normalize_arabic(text: str) -> str:
-    """Normalize Arabic/Levantine text for deterministic matching."""
+    """Normalize Arabic/Levantine text for deterministic matching (memoized pure function)."""
     if not text:
         return ""
     cleaned = text.translate(ARABIC_DIGITS).strip().lower()
@@ -62,6 +65,50 @@ def normalize_arabic(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+AMBIGUOUS_CAKE_QUERIES: frozenset[str] = frozenset(
+    {
+        "كيك",
+        "كيكه",
+        "كيكات",
+        "تورته",
+        "cake",
+        "cakes",
+        "custom cake",
+        "custom cakes",
+        "birthday cake",
+    }
+)
+
+AMBIGUOUS_SWEETS_QUERIES: frozenset[str] = frozenset(
+    {
+        "حلو",
+        "حلويات",
+        "حلويات عربيه",
+        "شي حلو",
+        "اشي حلو",
+        "حاجه حلوه",
+        "sweets",
+        "sweet",
+        "dessert",
+        "desserts",
+        "arabic sweets",
+    }
+)
+
+AMBIGUOUS_FOOD_QUERIES: frozenset[str] = frozenset(
+    {
+        "مخبوزات",
+        "اكل",
+        "طبخ",
+        "bakery",
+        "food",
+        "menu",
+        "قائمه",
+        "قائمه الطعام",
+    }
+)
+
+
 class MenuMatcher:
     """Deterministic catalog and delivery-zone matcher backed by authoritative JSON data."""
 
@@ -74,6 +121,29 @@ class MenuMatcher:
         self.zones = delivery_zones
         self._catalog_by_id = {item.item_id: item for item in catalog_items}
         self._zones_by_id = {zone.zone_id: zone for zone in delivery_zones}
+        # Normalization is the expensive part of fuzzy matching; do it once per catalog.
+        self._catalog_candidates: list[tuple[MenuCatalogItem, list[str]]] = [
+            (
+                item,
+                [
+                    norm
+                    for cand in (item.name_ar, item.name_en, *item.aliases)
+                    if (norm := normalize_arabic(cand))
+                ],
+            )
+            for item in catalog_items
+        ]
+        self._zone_candidates: list[tuple[DeliveryZone, list[str]]] = [
+            (
+                zone,
+                [
+                    norm
+                    for cand in (zone.name_ar, zone.name_en, *zone.aliases)
+                    if (norm := normalize_arabic(cand))
+                ],
+            )
+            for zone in delivery_zones
+        ]
 
     @classmethod
     def from_files(
@@ -97,22 +167,89 @@ class MenuMatcher:
         """Return delivery zone by ID."""
         return self._zones_by_id.get(zone_id)
 
+    def is_ambiguous_item_query(self, raw_name: str) -> list[MenuCatalogItem] | None:
+        """Return candidate catalog options when `raw_name` is a generic category without SKU/flavor."""
+        query = normalize_arabic(raw_name)
+        for prefix in (
+            "عاوز اشتري ",
+            "عاوزه اشتري ",
+            "بدي اشتري ",
+            "اريد شراء ",
+            "عاوز ",
+            "عاوزه ",
+            "عاوزها ",
+            "اشتري ",
+            "ابغي ",
+            "ابغى ",
+            "بدي ",
+            "بدنا ",
+            "اريد ",
+            "اطلب ",
+            "محتاج ",
+            "محتاجه ",
+            "لو سمحت ",
+            "من فضلك ",
+            "i would like to buy ",
+            "i want to buy ",
+            "i want ",
+            "would like ",
+            "to buy ",
+            "buy ",
+            "order ",
+            "please ",
+        ):
+            p_norm = normalize_arabic(prefix)
+            if query.startswith(f"{p_norm} "):
+                query = query[len(p_norm) + 1 :].strip()
+        if not query:
+            return None
+        if query in AMBIGUOUS_CAKE_QUERIES:
+            cakes = [c for c in self.catalog if c.category == "custom_cakes"]
+            preferred_ids = ["CAKE-CHOC-20", "CAKE-CHOC-10", "CAKE-VAN-20", "CAKE-REDV-20"]
+            by_id = {c.item_id: c for c in cakes}
+            ordered = [by_id[i] for i in preferred_ids if i in by_id]
+            return ordered[:4] or cakes[:4]
+        if query in AMBIGUOUS_SWEETS_QUERIES:
+            preferred_ids = [
+                "KUNAFA-KHISHNA-TRAY",
+                "MAMOOL-DATE-KG",
+                "BAKLAVA-PIST-KG",
+                "CAKE-CHOC-20",
+            ]
+            ordered = [self._catalog_by_id[i] for i in preferred_ids if i in self._catalog_by_id]
+            return ordered[:4] or self.catalog[:4]
+        if query in AMBIGUOUS_FOOD_QUERIES:
+            preferred_ids = [
+                "CAKE-CHOC-20",
+                "KUNAFA-KHISHNA-TRAY",
+                "MAMOOL-DATE-KG",
+                "MUSAKHAN-ROLLS-24",
+            ]
+            ordered = [self._catalog_by_id[i] for i in preferred_ids if i in self._catalog_by_id]
+            return ordered[:4] or self.catalog[:4]
+        return None
+
     def match_item(self, extracted: ExtractedItem) -> MatchedOrderLine | None:
         """Match a single extracted item to an authoritative catalog entry."""
+        if self.is_ambiguous_item_query(extracted.raw_name) is not None:
+            return None
         query = normalize_arabic(extracted.raw_name)
         if not query:
             return None
 
         best_item: MenuCatalogItem | None = None
         best_score = -1.0
+        exclusions_norm = {normalize_arabic(a) for a in extracted.allergy_exclusions}
+        wants_gf = (
+            "جلوتين" in query
+            or "قمح" in query
+            or "gluten" in query
+            or bool(exclusions_norm & {"gluten", "wheat", "جلوتين", "قمح"})
+        )
 
-        for item in self.catalog:
-            candidates = [item.name_ar, item.name_en, *item.aliases]
+        for item, candidates in self._catalog_candidates:
             item_best = 0.0
-            for cand in candidates:
-                cand_norm = normalize_arabic(cand)
-                if not cand_norm:
-                    continue
+            for cand_norm in candidates:
                 if query == cand_norm:
                     score = 100.0
                 elif (
@@ -137,13 +274,6 @@ class MenuMatcher:
                     item_best += 8.0
 
             # Disambiguate gluten-free cake explicitly if requested (in query or allergy_exclusions)
-            exclusions_norm = {normalize_arabic(a) for a in extracted.allergy_exclusions}
-            wants_gf = (
-                "جلوتين" in query
-                or "قمح" in query
-                or "gluten" in query
-                or bool(exclusions_norm & {"gluten", "wheat", "جلوتين", "قمح"})
-            )
             if wants_gf and "GF" in item.item_id:
                 item_best += 15.0
             elif not wants_gf and "GF" in item.item_id:
@@ -166,7 +296,7 @@ class MenuMatcher:
 
         qty = float(extracted.quantity)
         unit_price = float(best_item.price_jod)
-        line_total = max(0.01, round(unit_price * qty, 2))
+        line_total = max(0.001, float(quantize_jod(to_decimal(unit_price) * to_decimal(qty))))
         return MatchedOrderLine(
             item_id=best_item.item_id,
             name_ar=best_item.name_ar,
@@ -206,12 +336,8 @@ class MenuMatcher:
 
         best_zone: DeliveryZone | None = None
         best_score = 0.0
-        for zone in self.zones:
-            candidates = [zone.name_ar, zone.name_en, *zone.aliases]
-            for cand in candidates:
-                cand_norm = normalize_arabic(cand)
-                if not cand_norm:
-                    continue
+        for zone, candidates in self._zone_candidates:
+            for cand_norm in candidates:
                 if query == cand_norm:
                     score = 98.0
                 elif (
@@ -231,12 +357,40 @@ class MenuMatcher:
     def search_menu_for_inquiry(self, query_text: str, top_k: int = 4) -> list[MenuCatalogItem]:
         """Return top matching catalog items for read-only customer price inquiries."""
         norm_q = normalize_arabic(query_text)
+        amb = self.is_ambiguous_item_query(query_text)
+        if amb is not None:
+            return amb[:top_k]
+        # Generic cake mention inside a longer phrase like "how much are your cakes?"
+        if any(w in norm_q.split() for w in ("كيك", "كيكه", "كيكات", "cake", "cakes")) and not any(
+            fl in norm_q
+            for fl in (
+                "شوكو",
+                "شوكولاته",
+                "فانيلا",
+                "ريد فيلفت",
+                "فستق",
+                "لوتس",
+                "تشيز",
+                "سيباستيان",
+                "جلوتين",
+                "chocolate",
+                "vanilla",
+                "velvet",
+                "pistachio",
+                "lotus",
+                "cheese",
+                "gluten",
+            )
+        ):
+            cakes = self.is_ambiguous_item_query("cake")
+            if cakes:
+                return cakes[:top_k]
+
         scored: list[tuple[float, MenuCatalogItem]] = []
-        for item in self.catalog:
+        for item, candidates in self._catalog_candidates:
             best = 0.0
-            for cand in [item.name_ar, item.name_en, *item.aliases]:
-                cand_norm = normalize_arabic(cand)
-                if cand_norm and cand_norm in norm_q:
+            for cand_norm in candidates:
+                if cand_norm in norm_q:
                     best = max(best, 95.0)
                 else:
                     best = max(best, float(fuzz.partial_ratio(norm_q, cand_norm)))
@@ -249,12 +403,11 @@ class MenuMatcher:
         """Return any delivery zones mentioned in an inquiry string."""
         norm_q = normalize_arabic(query_text)
         found: list[DeliveryZone] = []
-        for zone in self.zones:
+        for zone, candidates in self._zone_candidates:
             if zone.zone_id == "PICKUP":
                 continue
-            for cand in [zone.name_ar, zone.name_en, *zone.aliases]:
-                cand_norm = normalize_arabic(cand)
-                if cand_norm and cand_norm in norm_q:
+            for cand_norm in candidates:
+                if cand_norm in norm_q:
                     found.append(zone)
                     break
         return found

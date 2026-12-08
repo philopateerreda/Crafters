@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from src.sqlite_utils import connect_sqlite, ensure_wal_mode
+
 
 class CustomerMemoryStore:
     """Stores synthetic/consented customer profile preferences with source & timestamp."""
@@ -19,14 +21,11 @@ class CustomerMemoryStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:
+            ensure_wal_mode(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS customer_profiles (

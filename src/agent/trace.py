@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -52,9 +52,13 @@ class AgentEvent(BaseModel):
 class TraceBroadcaster:
     """In-memory per-thread pub/sub broadcaster feeding SSE `/api/trace/{thread_id}`."""
 
+    MAX_THREAD_HISTORIES = 200
+    MAX_EVENTS_PER_THREAD = 100
+
     def __init__(self) -> None:
         self._subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = defaultdict(list)
-        self._recent_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._recent_events: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+        self._seq: dict[str, int] = {}
         self._artifacts = load_behavior_artifacts()["versions"]
 
     def emit(
@@ -79,21 +83,35 @@ class TraceBroadcaster:
             payload=payload or {},
         )
         dumped = evt.model_dump()
+        seq = self._seq.get(thread_id, 0) + 1
+        self._seq[thread_id] = seq
+        dumped["seq"] = seq
         logger.info("agent_event %s", json.dumps(dumped, ensure_ascii=False, default=str))
-        hist = self._recent_events[thread_id]
+        hist = self._recent_events.setdefault(thread_id, [])
         hist.append(dumped)
-        if len(hist) > 100:
-            del hist[:-100]
+        if len(hist) > self.MAX_EVENTS_PER_THREAD:
+            del hist[: -self.MAX_EVENTS_PER_THREAD]
+        self._recent_events.move_to_end(thread_id)
+        # Bound total retained thread histories; never evict a thread with live subscribers.
+        while len(self._recent_events) > self.MAX_THREAD_HISTORIES:
+            oldest = next(iter(self._recent_events))
+            if self._subscribers.get(oldest):
+                self._recent_events.move_to_end(oldest)
+                break
+            self._recent_events.pop(oldest, None)
+            self._seq.pop(oldest, None)
         for q in list(self._subscribers.get(thread_id, [])):
             with contextlib.suppress(asyncio.QueueFull):
                 q.put_nowait(dumped)
         return evt
 
     def get_history(self, thread_id: str) -> list[dict[str, Any]]:
+        if thread_id in self._recent_events:
+            self._recent_events.move_to_end(thread_id)
         return list(self._recent_events.get(thread_id, []))
 
     def subscribe(self, thread_id: str) -> asyncio.Queue[dict[str, Any]]:
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=100)
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self.MAX_EVENTS_PER_THREAD)
         self._subscribers[thread_id].append(q)
         return q
 
@@ -101,6 +119,8 @@ class TraceBroadcaster:
         subs = self._subscribers.get(thread_id)
         if subs and q in subs:
             subs.remove(q)
+        if subs is not None and not subs:
+            self._subscribers.pop(thread_id, None)
 
 
 class WatchdogStopError(RuntimeError):
@@ -158,6 +178,10 @@ class WatchdogTracker:
             max(0, input_tokens) * 0.10 + max(0, output_tokens) * 0.40
         ) / 1_000_000.0
         self.check_budgets()
+
+    def remaining_sec(self) -> float:
+        """Seconds left in the wall-clock budget (never negative)."""
+        return max(0.0, self.max_wall_sec - (time.monotonic() - self.started_at))
 
     def check_budgets(self) -> None:
         elapsed = time.monotonic() - self.started_at

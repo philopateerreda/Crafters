@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from contracts.schemas import AuditRecord
+from src.sqlite_utils import connect_sqlite, ensure_wal_mode
 
 GENESIS_HASH = "0" * 64
 
@@ -26,15 +27,11 @@ class AuditLedger:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn:
+            ensure_wal_mode(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS decision_audit_log (
@@ -72,6 +69,12 @@ class AuditLedger:
 
                 CREATE INDEX IF NOT EXISTS idx_hitl_approval_id
                     ON hitl_dispatch_guard(approval_id);
+
+                CREATE INDEX IF NOT EXISTS idx_hitl_pending
+                    ON hitl_dispatch_guard(decision_status, dispatched_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_hitl_thread_pending
+                    ON hitl_dispatch_guard(thread_id, decision_status);
 
                 CREATE TABLE IF NOT EXISTS whatsapp_inbound_dedup (
                     wa_message_id TEXT PRIMARY KEY,
@@ -139,6 +142,9 @@ class AuditLedger:
                 CREATE INDEX IF NOT EXISTS idx_fact_plan
                     ON fact_ledger(plan_id, fact_key);
 
+                CREATE INDEX IF NOT EXISTS idx_fact_plan_active
+                    ON fact_ledger(plan_id, fact_id) WHERE superseded = 0;
+
                 CREATE TABLE IF NOT EXISTS effects (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     run_id TEXT NOT NULL,
@@ -154,8 +160,17 @@ class AuditLedger:
 
                 CREATE INDEX IF NOT EXISTS idx_effects_approval
                     ON effects(approval_id, effect_key);
+
+                CREATE TABLE IF NOT EXISTS inventory_deductions (
+                    order_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    deducted_at TEXT NOT NULL
+                );
                 """
             )
+            # The UNIQUE(approval_id, effect_key) autoindex already serves lookups;
+            # the explicit duplicate index only added write amplification.
+            conn.execute("DROP INDEX IF EXISTS idx_effects_approval;")
             # Safe forward migration for pre-Phase2 databases lacking new hitl_dispatch_guard columns
             cols = {
                 str(r["name"])
@@ -431,6 +446,21 @@ class AuditLedger:
             conn.commit()
             return cursor.rowcount == 1
 
+    def release_hitl_claim(self, run_id: str) -> bool:
+        """Roll a failed in-flight claim back to pending (only for claiming:* states)."""
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            cursor = conn.execute(
+                """
+                UPDATE hitl_dispatch_guard
+                SET decision_status = 'pending', decision_json = NULL
+                WHERE run_id = ? AND decision_status LIKE 'claiming:%'
+                """,
+                (run_id,),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+
     def expire_thread_pending_cards(self, thread_id: str, reason: str = "forgotten") -> int:
         """Close pending HITL cards for a thread (used on /forget or /reset)."""
         with contextlib.closing(self._connect()) as conn:
@@ -482,6 +512,19 @@ class AuditLedger:
             row = conn.execute(
                 "SELECT * FROM hitl_dispatch_guard WHERE approval_id = ? ORDER BY dispatched_at DESC LIMIT 1",
                 (approval_id,),
+            ).fetchone()
+        return self._row_to_dispatch_dict(row) if row is not None else None
+
+    def get_pending_approval_for_thread(self, thread_id: str) -> dict[str, Any] | None:
+        """Return the newest still-pending HITL card for a thread, if any."""
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM hitl_dispatch_guard
+                WHERE thread_id = ? AND decision_status = 'pending'
+                ORDER BY dispatched_at DESC LIMIT 1
+                """,
+                (thread_id,),
             ).fetchone()
         return self._row_to_dispatch_dict(row) if row is not None else None
 
@@ -729,6 +772,39 @@ class AuditLedger:
             )
             conn.commit()
             return int(cur.lastrowid or 0)
+
+    def record_facts_batch(self, facts: list[dict[str, Any]]) -> int:
+        """Persist many provenance-tagged facts in ONE SQLite transaction.
+
+        Each fact dict carries: thread_id, plan_id, fact_key, value, tool_name, args_hash.
+        """
+        if not facts:
+            return 0
+        now_iso = datetime.now(UTC).isoformat()
+        rows = [
+            (
+                str(f["thread_id"]),
+                str(f["plan_id"]),
+                str(f["fact_key"]),
+                json.dumps(f["value"], ensure_ascii=False, sort_keys=True, default=str),
+                str(f["tool_name"]),
+                str(f["args_hash"]),
+                now_iso,
+            )
+            for f in facts
+        ]
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.executemany(
+                """
+                INSERT INTO fact_ledger (
+                    thread_id, plan_id, fact_key, value_json, tool_name, args_hash, timestamp, superseded
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                rows,
+            )
+            conn.commit()
+        return len(rows)
 
     def get_facts_for_plan(
         self, plan_id: str, *, include_superseded: bool = False

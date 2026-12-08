@@ -48,9 +48,11 @@ def _format_evidence_lines(card: OwnerApprovalCard) -> list[str]:
 
     if card.pricing is not None:
         p = card.pricing
+        zone_lbl = card.delivery_zone or card.delivery_mode
+        addr_lbl = f" — {card.delivery_address}" if card.delivery_address else ""
         lines_out.append(
             f"<b>التوصيل:</b> {p.delivery_fee_jod:.2f} د.أ "
-            f"({html.escape(card.delivery_zone or card.delivery_mode)})"
+            f"({html.escape(zone_lbl + addr_lbl)})"
         )
         lines_out.append(
             f"<b>الإجمالي:</b> <b>{p.total_jod:.2f} د.أ</b> | "
@@ -99,7 +101,7 @@ def render_telegram_approval_card_html(card: OwnerApprovalCard) -> str:
     header = (
         f"🧁 <b>بطاقة موافقة المالك</b> (v{card.card_version})\n"
         f"<b>النوع:</b> {html.escape(card.card_type)} | "
-        f"<b>العميل:</b> {html.escape(card.customer_phone)}"
+        f"<b>العميل:</b> {html.escape(card.customer_name)} ({html.escape(card.customer_phone)})"
     )
     footer = f"<b>معرّف الاعتماد:</b> <code>{html.escape(card.approval_id)}</code>"
 

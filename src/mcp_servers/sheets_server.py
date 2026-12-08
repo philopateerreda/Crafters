@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from contracts.mcp_contracts import (
 from contracts.schemas import IngredientRequirement
 from src.config import Settings, get_active_settings
 from src.engine.inventory import InventoryEngine
+from src.sqlite_utils import connect_sqlite, ensure_wal_mode
 
 logger = logging.getLogger(__name__)
 
@@ -32,18 +34,27 @@ class SheetsBackend:
         self.settings = settings
         self.db_path = settings.sqlite_db_file
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._json_cache: dict[str, tuple[tuple[int, int], Any]] = {}
         self._init_schema()
         self.seed_defaults_if_empty()
 
+    def _read_json_cached(self, path: Path) -> Any:
+        """Read a JSON artifact with mtime+size invalidation (immutable in steady state)."""
+        st = path.stat()
+        version = (st.st_mtime_ns, st.st_size)
+        cached = self._json_cache.get(str(path))
+        if cached is not None and cached[0] == version:
+            return cached[1]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self._json_cache[str(path)] = (version, data)
+        return data
+
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:
+            ensure_wal_mode(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS inventory_stock (
@@ -80,6 +91,9 @@ class SheetsBackend:
                 CREATE INDEX IF NOT EXISTS idx_orders_phone
                     ON orders_mirror(customer_phone, updated_at DESC);
 
+                CREATE INDEX IF NOT EXISTS idx_orders_status
+                    ON orders_mirror(status, updated_at DESC);
+
                 CREATE TABLE IF NOT EXISTS procurement_lists (
                     procurement_id TEXT PRIMARY KEY,
                     target_date TEXT NOT NULL,
@@ -87,6 +101,12 @@ class SheetsBackend:
                     estimated_cost_jod REAL NOT NULL,
                     status TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS inventory_deductions (
+                    order_id TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    deducted_at TEXT NOT NULL
                 );
                 """
             )
@@ -272,12 +292,12 @@ class SheetsBackend:
     def read_menu_catalog(self) -> list[dict[str, Any]]:
         """Read authoritative menu catalog."""
         path = self.settings.resolve_path(self.settings.menu_catalog_path)
-        return json.loads(path.read_text(encoding="utf-8"))
+        return list(self._read_json_cached(path))
 
     def read_delivery_zones(self) -> list[dict[str, Any]]:
         """Read authoritative delivery zones."""
         path = self.settings.resolve_path(self.settings.delivery_zones_path)
-        return json.loads(path.read_text(encoding="utf-8"))
+        return list(self._read_json_cached(path))
 
     def read_inventory_stock(self) -> dict[str, float]:
         """Read current inventory quantities from Google Sheets or local SQLite mirror."""
@@ -442,12 +462,24 @@ class SheetsBackend:
         )
 
     def deduct_inventory_bom(self, req: DeductInventoryRequest) -> DeductInventoryResponse:
-        """Deduct BOM ingredients from inventory stock after Owner approval."""
+        """Deduct BOM ingredients from inventory stock after Owner approval.
+
+        The stock update and the per-order idempotency marker commit in the SAME
+        SQLite transaction, so a crash between the external write and the effects
+        table can never double-deduct on replay.
+        """
         now_iso = datetime.now(UTC).isoformat()
         low_alerts: list[str] = []
         deducted = 0
 
         with contextlib.closing(self._connect()) as conn, conn:
+            prior = conn.execute(
+                "SELECT payload_json FROM inventory_deductions WHERE order_id = ?",
+                (req.order_id,),
+            ).fetchone()
+            if prior is not None:
+                return DeductInventoryResponse.model_validate_json(str(prior["payload_json"]))
+
             for item in req.requirements:
                 row = conn.execute(
                     "SELECT available_qty, reorder_threshold, name_ar FROM inventory_stock WHERE ingredient_id = ?",
@@ -463,14 +495,19 @@ class SheetsBackend:
                 deducted += 1
                 if new_qty <= float(row["reorder_threshold"]):
                     low_alerts.append(f"{row['name_ar']} ({new_qty} {item.unit})")
-            conn.commit()
 
-        return DeductInventoryResponse(
-            order_id=req.order_id,
-            deducted_count=deducted,
-            backend="sqlite_local_mirror",
-            low_stock_alerts=low_alerts,
-        )
+            response = DeductInventoryResponse(
+                order_id=req.order_id,
+                deducted_count=deducted,
+                backend="sqlite_local_mirror",
+                low_stock_alerts=low_alerts,
+            )
+            conn.execute(
+                "INSERT INTO inventory_deductions (order_id, payload_json, deducted_at) VALUES (?, ?, ?)",
+                (req.order_id, response.model_dump_json(), now_iso),
+            )
+
+        return response
 
     def record_procurement_list(
         self,
@@ -509,9 +546,30 @@ class SheetsBackend:
 
 sheets_mcp = FastMCP("microcraft-sheets-mcp")
 
+_BACKEND_CACHE: dict[tuple[Any, ...], SheetsBackend] = {}
+_CACHE_LOCK = threading.Lock()
+
 
 def _backend() -> SheetsBackend:
-    return SheetsBackend(get_active_settings())
+    s = get_active_settings()
+    key = (
+        str(s.sqlite_db_path),
+        str(s.menu_catalog_path),
+        str(s.delivery_zones_path),
+        str(s.recipes_bom_path),
+        s.google_sheets_spreadsheet_id,
+        s.google_service_account_json,
+    )
+    backend = _BACKEND_CACHE.get(key)
+    if backend is None:
+        with _CACHE_LOCK:
+            backend = _BACKEND_CACHE.get(key)
+            if backend is None:
+                if len(_BACKEND_CACHE) > 32:
+                    _BACKEND_CACHE.clear()
+                backend = SheetsBackend(s)
+                _BACKEND_CACHE[key] = backend
+    return backend
 
 
 @sheets_mcp.tool

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import uuid
 from typing import Any
 
@@ -14,6 +16,29 @@ from contracts.schemas import OwnerDecision
 from src.config import Settings
 from src.graph.nodes import MicroCraftNodes
 from src.graph.state import MicroCraftState
+
+
+def _serialized_per_thread(fn: Any) -> Any:
+    """Serialize graph turns for the same thread_id inside one process.
+
+    Telegram already has a per-chat lock, but Console/WhatsApp/CLI do not; concurrent
+    turns on one LangGraph thread silently lost checkpoint updates in profiling.
+    """
+
+    @functools.wraps(fn)
+    async def wrapper(self: MicroCraftWorkflowEngine, *args: Any, **kwargs: Any) -> Any:
+        thread_id = str(kwargs.get("thread_id") or (args[0] if args else "") or "")
+        if not thread_id:
+            return await fn(self, *args, **kwargs)
+        lock = self._get_thread_lock(thread_id)
+        async with lock:
+            try:
+                return await fn(self, *args, **kwargs)
+            finally:
+                if not lock.locked() and not getattr(lock, "_waiters", None):
+                    self._thread_locks.pop(thread_id, None)
+
+    return wrapper
 
 
 def _route_after_stt(state: MicroCraftState) -> str:
@@ -120,6 +145,21 @@ class MicroCraftWorkflowEngine:
         self._conn: aiosqlite.Connection | None = None
         self._checkpointer: AsyncSqliteSaver | None = None
         self._graph: Any = None
+        self._thread_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_thread_lock(self, thread_id: str) -> asyncio.Lock:
+        lock = self._thread_locks.get(thread_id)
+        if lock is None:
+            if len(self._thread_locks) > 256:
+                for key in [
+                    k
+                    for k, candidate in self._thread_locks.items()
+                    if not candidate.locked() and not getattr(candidate, "_waiters", None)
+                ][:128]:
+                    self._thread_locks.pop(key, None)
+            lock = asyncio.Lock()
+            self._thread_locks[thread_id] = lock
+        return lock
 
     async def startup(self) -> None:
         """Open SQLite WAL connection and compile StateGraph."""
@@ -128,6 +168,9 @@ class MicroCraftWorkflowEngine:
         self._conn = await aiosqlite.connect(str(self.settings.checkpoint_db_file))
         await self._conn.execute("PRAGMA journal_mode=WAL;")
         await self._conn.execute("PRAGMA synchronous=NORMAL;")
+        await self._conn.execute("PRAGMA busy_timeout=30000;")
+        await self._conn.execute("PRAGMA temp_store=MEMORY;")
+        await self._conn.execute("PRAGMA cache_size=-20000;")
         await self._conn.commit()
         self._checkpointer = AsyncSqliteSaver(self._conn)
         await self._checkpointer.setup()
@@ -146,6 +189,7 @@ class MicroCraftWorkflowEngine:
             await self.startup()
         return self._graph
 
+    @_serialized_per_thread
     async def process_message(
         self,
         *,
@@ -168,6 +212,22 @@ class MicroCraftWorkflowEngine:
         graph = await self._ensure_started()
         run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
         config = {"configurable": {"thread_id": thread_id}}
+
+        # Never start a new turn on top of a pending HITL interrupt: the new input
+        # resets approval_card/owner_decision and corrupts the durable checkpoint.
+        pre_snapshot = await graph.aget_state(config)
+        if pre_snapshot.next:
+            values = dict(pre_snapshot.values or {})
+            pending = self.nodes.ledger.get_pending_approval_for_thread(thread_id)
+            if not values.get("approval_card") and pending:
+                values["approval_card"] = pending["card"]
+            out = self._format_response(thread_id, values, interrupted=True)
+            out["blocked_pending_hitl"] = True
+            out["customer_reply"] = (
+                "عندك طلب سابق بانتظار موافقة المالك. "
+                "بتحب تعدله أو تلغيه؟ استخدم لوحة الموافقة أو أرسل /reset لبدء محادثة جديدة."
+            )
+            return out
 
         input_state: MicroCraftState = {
             "thread_id": thread_id,
@@ -203,6 +263,7 @@ class MicroCraftWorkflowEngine:
         interrupted = bool(snapshot.next)
         return self._format_response(thread_id, result, interrupted=interrupted)
 
+    @_serialized_per_thread
     async def resume_hitl(
         self,
         *,
@@ -216,7 +277,11 @@ class MicroCraftWorkflowEngine:
         if clear_crash_simulation:
             await graph.aupdate_state(config, {"simulate_crash_after_effect": None})
         pre_snapshot = await graph.aget_state(config)
-        if pre_snapshot.next and pre_snapshot.next[0] == "execute_approved_writes":
+        if not pre_snapshot.next:
+            return self._format_response(thread_id, dict(pre_snapshot.values or {}), interrupted=False)
+        if pre_snapshot.next[0] != "await_owner_decision":
+            # Crash/partial-run recovery: continue from the next durable node instead of
+            # injecting a resume value that no interrupt() is waiting for.
             result = await graph.ainvoke(None, config=config)
         else:
             result = await graph.ainvoke(Command(resume=decision.model_dump()), config=config)
@@ -230,7 +295,10 @@ class MicroCraftWorkflowEngine:
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = await graph.aget_state(config)
         values = dict(snapshot.values) if snapshot and snapshot.values else {}
-        return self._format_response(thread_id, values, interrupted=bool(snapshot.next))
+        interrupted = bool(snapshot.next)
+        formatted = self._format_response(thread_id, values, interrupted=interrupted)
+        formatted["next_nodes"] = list(snapshot.next) if snapshot else []
+        return formatted
 
     async def clear_thread_draft(self, thread_id: str) -> None:
         """Clear pending clarification/draft fields for `/reset` while keeping audit intact."""
@@ -242,6 +310,7 @@ class MicroCraftWorkflowEngine:
                 config,
                 {
                     "pending_clarification_state": None,
+                    "order_draft": {"reset_draft": True},
                     "clarification_needed": False,
                     "approval_card": None,
                     "hitl_dispatched": False,
@@ -285,7 +354,9 @@ class MicroCraftWorkflowEngine:
             "triage_result": state.get("triage_result"),
             "policy_decision": state.get("policy_decision"),
             "extraction_result": state.get("extraction_result"),
+            "order_draft": state.get("order_draft"),
             "matched_lines": state.get("matched_lines", []),
+            "delivery_zone": state.get("delivery_zone"),
             "pricing": state.get("pricing"),
             "inventory_check": state.get("inventory_check"),
             "oven_slot": state.get("oven_slot"),

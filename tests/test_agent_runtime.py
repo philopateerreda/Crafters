@@ -415,14 +415,14 @@ async def test_mandatory_skeleton_and_parallel_execution(tmp_path: Path) -> None
             model_used="scripted",
         )
         engine.nodes.planner = ScriptedPlanner(
-            plans_by_text={"بدي ٢ كنافة ناعمة لعبدون بكرا الساعة ٥ العصر": incomplete_plan},
+            plans_by_text={"بدي ٢ كنافة ناعمة لعبدون شارع 10 عمارة 5 بكرا الساعة ٥ العصر": incomplete_plan},
             fallback=DeterministicPlanner(settings, engine.nodes.menu_matcher),
         )
         res = await engine.process_message(
             thread_id="skel-parallel-1",
             customer_phone="0790000010",
             customer_name="أم لين",
-            text="بدي ٢ كنافة ناعمة لعبدون بكرا الساعة ٥ العصر",
+            text="بدي ٢ كنافة ناعمة لعبدون شارع 10 عمارة 5 بكرا الساعة ٥ العصر",
         )
         # Mandatory completeness skeleton injected price_order + check_bom + find_oven_slots
         assert res["interrupted"] is True
@@ -449,7 +449,7 @@ async def test_compound_multi_intent_decomposition_and_combined_hitl(tmp_path: P
             thread_id="compound-001",
             customer_phone="0790000010",
             customer_name="أم لين",
-            text="بدي ٢ كنافة ناعمة على عبدون بكرا الساعة ٥ العصر، وقديش التوصيل لعبدون، والغي طلبي القديم",
+            text="بدي ٢ كنافة ناعمة على عبدون شارع 10 عمارة 5 بكرا الساعة ٥ العصر، وقديش التوصيل لعبدون، والغي طلبي القديم",
         )
         plan = res["agent_plan"]
         kinds = {sg["kind"] for sg in plan["sub_goals"]}

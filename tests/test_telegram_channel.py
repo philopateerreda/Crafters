@@ -153,7 +153,7 @@ def test_telegram_webhook_security_dedup_callbacks_edit_and_double_tap(tmp_path:
                 "message_id": 10,
                 "chat": {"id": 5550001, "type": "private"},
                 "from": {"id": 5550001, "first_name": "Evil<script>Name"},
-                "text": "بدي صينية كنافة لبكرا العصر توصيل عبدون",
+                "text": "بدي صينية كنافة لبكرا العصر توصيل عبدون شارع 10 عمارة 5",
             },
         }
         r1 = client.post(
@@ -400,7 +400,7 @@ async def test_telegram_restart_survival_and_voice_media_commands_forget(tmp_pat
                 "message_id": 5,
                 "chat": {"id": 5550003, "type": "private"},
                 "from": {"id": 5550003},
-                "text": "بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون",
+                "text": "بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون شارع 10 عمارة 5",
             },
         }
     )

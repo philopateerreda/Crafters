@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import random
@@ -32,6 +33,11 @@ from src.agent.tools import ToolRegistry
 from src.agent.trace import TraceBroadcaster, WatchdogTracker
 from src.config import Settings
 from src.engine.menu_matcher import MenuMatcher, normalize_arabic
+from src.llm.providers import (
+    STRUCTURED_TEMPERATURE,
+    CloudflareWorkersAI,
+    extract_first_balanced_json,
+)
 from src.system2.extractor import System2Extractor
 from src.system2.guardrails import inspect_untrusted_text
 
@@ -131,8 +137,13 @@ class CircuitBreaker:
             self.opened_at = time.monotonic()
 
 
+_SUBGOAL_CLAUSE_RE = re.compile(
+    r"[,،\n]+|\b(?:و|and)\b(?=\s+(?:قديش|بكم|الغي|لغيلها|بدي|اطلب|what|how|cancel|order))"
+)
+
+
 def _split_clauses(raw_text: str) -> list[str]:
-    parts = re.split(r"[,،\n]+|\b(?:و|and)\b(?=\s+(?:قديش|بكم|الغي|لغيلها|بدي|اطلب|what|how|cancel|order))", raw_text)
+    parts = _SUBGOAL_CLAUSE_RE.split(raw_text)
     return [p.strip() for p in parts if p and p.strip()]
 
 
@@ -162,13 +173,70 @@ class DeterministicPlanner:
                 return "complaint"
             has_inq = any(
                 w in norm or w in low
-                for w in ("قديش", "بكم", "كم سعر", "كم التوصيل", "delivery fee", "how much", "what's", "what is")
+                for w in (
+                    "قديش",
+                    "بكم",
+                    "كم سعر",
+                    "كم التوصيل",
+                    "بتوصلوا",
+                    "في توصيل",
+                    "شو عندكم",
+                    "عندكم",
+                    "delivery fee",
+                    "how much",
+                    "do you have",
+                    "what's",
+                    "what is",
+                )
+            )
+            has_order_verb = any(
+                w in norm or w in low
+                for w in (
+                    "بدي",
+                    "عاوز",
+                    "عاوزه",
+                    "عاوزها",
+                    "اطلب",
+                    "احجز",
+                    "ابعتولي",
+                    "جهزولي",
+                    "order",
+                )
             )
             has_ord = any(
                 w in norm or w in low
-                for w in ("بدي", "اطلب", "احجز", "order", "صينيه", "كيكه", "كنافه", "معمول", "منسف", "بقلاوه", "knafeh", "cake", "maamoul")
+                for w in (
+                    "بدي",
+                    "عاوز",
+                    "عاوزه",
+                    "عاوزها",
+                    "اطلب",
+                    "احجز",
+                    "ابعتولي",
+                    "جهزولي",
+                    "توصيل",
+                    "استلام",
+                    "order",
+                    "pickup",
+                    "deliver",
+                    "صينيه",
+                    "كيك",
+                    "كيكه",
+                    "كنافه",
+                    "معمول",
+                    "منسف",
+                    "بقلاوه",
+                    "knafeh",
+                    "kunafa",
+                    "cake",
+                    "maamoul",
+                    "vanilla",
+                    "chocolate",
+                    "baklava",
+                    "brownies",
+                )
             )
-            if has_inq and not has_ord:
+            if has_inq and not has_order_verb:
                 return "inquiry"
             if has_ord:
                 return "order"
@@ -431,6 +499,9 @@ class GeminiPlanner:
         self.fallback = DeterministicPlanner(settings, menu_matcher)
         self.circuit = CircuitBreaker()
         self.artifacts = load_behavior_artifacts()
+        self.cloudflare = CloudflareWorkersAI(settings)
+        self.last_llm_errors: list[dict[str, Any]] = []
+        self._client: Any = None
 
     @staticmethod
     def _to_agent_plan(
@@ -516,9 +587,7 @@ class GeminiPlanner:
         thread_id: str,
         run_id: str,
     ) -> AgentPlan:
-        if not self.settings.gemini_api_key or not self.circuit.allow():
-            if self.settings.strict_live_ai:
-                raise RuntimeError("Gemini planner unavailable while STRICT_LIVE_AI=true")
+        async def _fallback() -> AgentPlan:
             return await self.fallback.create_plan(
                 plan_id=plan_id,
                 raw_text=raw_text,
@@ -535,27 +604,13 @@ class GeminiPlanner:
                 run_id=run_id,
             )
 
-        try:
-            from google import genai  # type: ignore[import-not-found]
-            from google.genai import types  # type: ignore[import-not-found]
-        except ImportError:
-            if self.settings.strict_live_ai:
-                raise
-            return await self.fallback.create_plan(
-                plan_id=plan_id,
-                raw_text=raw_text,
-                customer_phone=customer_phone,
-                triage=triage,
-                extraction=extraction,
-                compacted_memory=compacted_memory,
-                customer_profile=customer_profile,
-                registry=registry,
-                phases=phases,
-                watchdog=watchdog,
-                broadcaster=broadcaster,
-                thread_id=thread_id,
-                run_id=run_id,
-            )
+        self.last_llm_errors = []
+        if not (self.settings.gemini_api_key or self.cloudflare.available) or not self.circuit.allow():
+            if self.settings.strict_live_ai and not self.settings.local_fallback:
+                raise RuntimeError("No planner LLM provider available while STRICT_LIVE_AI=true")
+            return await _fallback()
+
+
 
         allowed = allowed_tools_for_phases(phases)
         tool_schemas = registry.planner_tool_schemas(allowed)
@@ -585,7 +640,88 @@ class GeminiPlanner:
             ContextBlock(role="user_input", source="inbound_message", content=raw_text),
         ]
         prompt = build_provenance_context(blocks)
-        client = genai.Client(api_key=self.settings.gemini_api_key)
+        schema_hint = json.dumps(_GeminiPlanDTO.model_json_schema(), ensure_ascii=False)
+
+        # Primary: Cloudflare Workers AI ordered failover chain.
+        if self.cloudflare.available:
+            validation_feedback = ""
+            for _attempt in range(2):
+                cf_prompt = (
+                    prompt
+                    if not validation_feedback
+                    else f"{prompt}\n\n<block role=\"system_policy\" source=\"plan_validator\">Fix the plan validation error and regenerate valid JSON: {validation_feedback}</block>"
+                )
+                cf = await asyncio.to_thread(
+                    self.cloudflare.generate,
+                    prompt=cf_prompt,
+                    json_mode=True,
+                    schema_hint=schema_hint,
+                    max_tokens=1500,
+                    temperature=STRUCTURED_TEMPERATURE,
+                    require_valid_json=True,
+                    response_model=_GeminiPlanDTO,
+                )
+                self.last_llm_errors.extend(self.cloudflare.last_errors)
+                if cf is None:
+                    break
+                watchdog.record_tokens(cf.prompt_tokens, cf.completion_tokens)
+                try:
+                    cleaned = extract_first_balanced_json(cf.text)
+                    dto = _GeminiPlanDTO.model_validate_json(cleaned)
+                    plan = self._to_agent_plan(
+                        dto, plan_id=plan_id, model_name=f"cloudflare:{cf.model}"
+                    )
+                    active = compute_active_phases(plan.sub_goals) if plan.sub_goals else phases
+                    PlanValidator.validate_plan(
+                        plan,
+                        allowed_tools=allowed_tools_for_phases(active),
+                        active_phases=active,
+                        registry=registry,
+                    )
+                    self.circuit.record_success()
+                    return plan
+                except PlanValidationError as verr:
+                    validation_feedback = str(verr)
+                    self.last_llm_errors.append(
+                        {
+                            "model": f"cloudflare:{cf.model}",
+                            "error_type": "PlanValidationError",
+                            "detail": validation_feedback[:220],
+                        }
+                    )
+                    broadcaster.emit(
+                        event_type="gate_blocked",
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        plan_id=plan_id,
+                        model_id=f"cloudflare:{cf.model}",
+                        payload={"attempt": _attempt + 1, "validation_error": validation_feedback},
+                    )
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    self.last_llm_errors.append(
+                        {
+                            "model": f"cloudflare:{cf.model}",
+                            "error_type": type(exc).__name__,
+                            "detail": str(exc)[:220],
+                        }
+                    )
+                    logger.warning("Cloudflare planner failed: %s", exc)
+                    break
+
+        # Fallback: Gemini ordered planner chain.
+        try:
+            from google import genai  # type: ignore[import-not-found]
+            from google.genai import types  # type: ignore[import-not-found]
+        except ImportError:
+            if self.settings.strict_live_ai:
+                raise
+            return await _fallback()
+        if not self.settings.gemini_api_key:
+            return await _fallback()
+        if self._client is None:
+            self._client = genai.Client(api_key=self.settings.gemini_api_key)
+        client = self._client
 
         for model_name in self.settings.gemini_planner_chain:
             validation_feedback = ""
@@ -596,15 +732,18 @@ class GeminiPlanner:
                         if not validation_feedback
                         else f"{prompt}\n\n<block role=\"system_policy\" source=\"plan_validator\">Fix the plan validation error and regenerate valid JSON: {validation_feedback}</block>"
                     )
-                    resp = await client.aio.models.generate_content(
-                        model=model_name,
-                        contents=full_prompt,
-                        config=types.GenerateContentConfig(
-                            temperature=0.0,
-                            seed=42,
-                            response_mime_type="application/json",
-                            response_schema=_GeminiPlanDTO,
+                    resp = await asyncio.wait_for(
+                        client.aio.models.generate_content(
+                            model=model_name,
+                            contents=full_prompt,
+                            config=types.GenerateContentConfig(
+                                temperature=STRUCTURED_TEMPERATURE,
+                                seed=42,
+                                response_mime_type="application/json",
+                                response_schema=_GeminiPlanDTO,
+                            ),
                         ),
+                        timeout=max(0.05, watchdog.remaining_sec()),
                     )
                     usage = getattr(resp, "usage_metadata", None)
                     if usage:
@@ -612,7 +751,8 @@ class GeminiPlanner:
                             int(getattr(usage, "prompt_token_count", 0) or 0),
                             int(getattr(usage, "candidates_token_count", 0) or 0),
                         )
-                    dto = _GeminiPlanDTO.model_validate_json((resp.text or "").strip())
+                    cleaned = extract_first_balanced_json((resp.text or "").strip())
+                    dto = _GeminiPlanDTO.model_validate_json(cleaned)
                     plan = self._to_agent_plan(dto, plan_id=plan_id, model_name=model_name)
                     active = compute_active_phases(plan.sub_goals) if plan.sub_goals else phases
                     PlanValidator.validate_plan(
@@ -641,23 +781,9 @@ class GeminiPlanner:
                     await _async_jitter_backoff(attempt)
                     break
 
-        if self.settings.strict_live_ai:
-            raise RuntimeError("All Gemini planner models failed while STRICT_LIVE_AI=true")
-        return await self.fallback.create_plan(
-            plan_id=plan_id,
-            raw_text=raw_text,
-            customer_phone=customer_phone,
-            triage=triage,
-            extraction=extraction,
-            compacted_memory=compacted_memory,
-            customer_profile=customer_profile,
-            registry=registry,
-            phases=phases,
-            watchdog=watchdog,
-            broadcaster=broadcaster,
-            thread_id=thread_id,
-            run_id=run_id,
-        )
+        if self.settings.strict_live_ai and not self.settings.local_fallback:
+            raise RuntimeError("All planner models failed while STRICT_LIVE_AI=true and LOCAL_FALLBACK=false")
+        return await _fallback()
 
 
 async def _async_jitter_backoff(attempt: int) -> None:

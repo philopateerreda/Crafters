@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from pathlib import Path
+from typing import Any
 
 import arabic_reshaper
 from bidi.algorithm import get_display
@@ -28,6 +30,7 @@ FONT_CANDIDATES = [
 ]
 
 _REGISTERED_FONT_NAME: str | None = None
+_FONT_LOCK = threading.Lock()
 
 
 def shape_ar(text: str) -> str:
@@ -44,16 +47,19 @@ def ensure_arabic_font() -> str:
     if _REGISTERED_FONT_NAME is not None:
         return _REGISTERED_FONT_NAME
 
-    for candidate in FONT_CANDIDATES:
-        if candidate.exists():
-            font_name = "MicroCraftArabic"
-            pdfmetrics.registerFont(TTFont(font_name, str(candidate)))
-            _REGISTERED_FONT_NAME = font_name
-            return font_name
+    with _FONT_LOCK:
+        if _REGISTERED_FONT_NAME is not None:
+            return _REGISTERED_FONT_NAME
+        for candidate in FONT_CANDIDATES:
+            if candidate.exists():
+                font_name = "MicroCraftArabic"
+                pdfmetrics.registerFont(TTFont(font_name, str(candidate)))
+                _REGISTERED_FONT_NAME = font_name
+                return font_name
 
-    # Fallback built-in font if running on an unexpected minimal image
-    _REGISTERED_FONT_NAME = "Helvetica"
-    return _REGISTERED_FONT_NAME
+        # Fallback built-in font if running on an unexpected minimal image
+        _REGISTERED_FONT_NAME = "Helvetica"
+        return _REGISTERED_FONT_NAME
 
 
 class InvoiceBackend:
@@ -209,9 +215,23 @@ class InvoiceBackend:
 
 invoice_mcp = FastMCP("microcraft-invoice-mcp")
 
+_BACKEND_CACHE: dict[tuple[Any, ...], InvoiceBackend] = {}
+_CACHE_LOCK = threading.Lock()
+
 
 def _backend() -> InvoiceBackend:
-    return InvoiceBackend(get_active_settings())
+    s = get_active_settings()
+    key = (str(s.invoice_output_dir), s.bakery_name_ar, s.bakery_name_en)
+    backend = _BACKEND_CACHE.get(key)
+    if backend is None:
+        with _CACHE_LOCK:
+            backend = _BACKEND_CACHE.get(key)
+            if backend is None:
+                if len(_BACKEND_CACHE) > 32:
+                    _BACKEND_CACHE.clear()
+                backend = InvoiceBackend(s)
+                _BACKEND_CACHE[key] = backend
+    return backend
 
 
 @invoice_mcp.tool

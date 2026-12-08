@@ -80,7 +80,7 @@ def test_fastapi_e2e_console_audio_hitl_and_pdf_download(tmp_path: Path) -> None
                 "thread_id": "e2e-ord-1",
                 "customer_phone": "0790000031",
                 "customer_name": "أم لين",
-                "text": "توصيل على عبدون",
+                "text": "توصيل على عبدون شارع 10 عمارة 5",
             },
         )
         assert t2.status_code == 200
@@ -157,7 +157,7 @@ def test_whatsapp_webhook_verification_and_interactive_resume(tmp_path: Path) ->
                                         {
                                             "from": "962790000040",
                                             "type": "text",
-                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل على طبربور"},
+                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل على طبربور شارع 10 عمارة 5"},
                                         }
                                     ],
                                 }
@@ -310,7 +310,7 @@ def test_whatsapp_webhook_dedup_ogg_audio_and_clarification_dispatch(tmp_path: P
                                             "id": "wamid.EDITORD001",
                                             "from": "962790000043",
                                             "type": "text",
-                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل على طبربور"},
+                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل على طبربور شارع 10 عمارة 5"},
                                         }
                                     ]
                                 }

@@ -9,6 +9,7 @@ import html
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from contracts.mcp_contracts import (
 )
 from src.config import Settings, get_active_settings
 from src.observability.tracing import redact_secrets
+from src.sqlite_utils import connect_sqlite, ensure_wal_mode
 
 logger = logging.getLogger(__name__)
 
@@ -104,14 +106,11 @@ class TelegramBackend:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn:
+            ensure_wal_mode(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS telegram_outbox (
@@ -649,9 +648,24 @@ class TelegramBackend:
 
 telegram_mcp = FastMCP("microcraft-telegram-mcp")
 
+_BACKEND_CACHE: dict[tuple[Any, ...], TelegramBackend] = {}
+_CACHE_LOCK = threading.Lock()
+
 
 def _backend() -> TelegramBackend:
-    return TelegramBackend(get_active_settings())
+    s = get_active_settings()
+    transport = get_telegram_transport()
+    key = (str(s.sqlite_db_path), s.telegram_bot_token, s.telegram_api_base_url, id(transport))
+    backend = _BACKEND_CACHE.get(key)
+    if backend is None:
+        with _CACHE_LOCK:
+            backend = _BACKEND_CACHE.get(key)
+            if backend is None:
+                if len(_BACKEND_CACHE) > 32:
+                    _BACKEND_CACHE.clear()
+                backend = TelegramBackend(s, transport=transport)
+                _BACKEND_CACHE[key] = backend
+    return backend
 
 
 @telegram_mcp.tool

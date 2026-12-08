@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import uuid
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
     from src.graph.workflow import MicroCraftWorkflowEngine
 
 logger = logging.getLogger(__name__)
+
+_RESUME_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 class ChannelAdapter(Protocol):
@@ -42,8 +45,38 @@ async def resume_hitl_decision(
 ) -> tuple[bool, dict[str, Any]]:
     """Shared atomic HITL resume function used by Console (/api/hitl/resume), Telegram, and WhatsApp.
 
-    Returns (claimed_and_executed, payload_dict).
+    Returns (claimed_and_executed, payload_dict). Serialized per thread inside the process;
+    cross-process double taps remain guarded by the SQLite CAS in `try_claim_hitl_decision`.
     """
+    ledger = engine.nodes.ledger
+    rec = (
+        ledger.get_dispatch_by_approval_id(identifier)
+        if is_approval_id
+        else ledger.get_dispatch_record(identifier)
+    )
+    lock_key = str(rec["thread_id"]) if rec else identifier
+    lock = _RESUME_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _RESUME_LOCKS[lock_key] = lock
+    async with lock:
+        try:
+            return await _resume_hitl_decision_locked(
+                engine, identifier, decision, is_approval_id=is_approval_id
+            )
+        finally:
+            # Event-loop single-threaded: safe to evict an idle lock with no waiters.
+            if not lock.locked() and not getattr(lock, "_waiters", None):
+                _RESUME_LOCKS.pop(lock_key, None)
+
+
+async def _resume_hitl_decision_locked(
+    engine: MicroCraftWorkflowEngine,
+    identifier: str,
+    decision: OwnerDecision,
+    *,
+    is_approval_id: bool,
+) -> tuple[bool, dict[str, Any]]:
     ledger = engine.nodes.ledger
     rec = (
         ledger.get_dispatch_by_approval_id(identifier)
@@ -62,7 +95,35 @@ async def resume_hitl_decision(
                     "error": "not_interrupted",
                     "detail": f"Thread {identifier} is not awaiting HITL approval",
                 }
-            res = await engine.resume_hitl(thread_id=identifier, decision=decision)
+            next_nodes = state_now.get("next_nodes") or []
+            if next_nodes and next_nodes[0] != "await_owner_decision":
+                # Durable mid-node crash after the decision: continue the graph.
+                res = await engine.resume_hitl(thread_id=identifier, decision=decision)
+                return True, res
+            # A concurrent decision already claimed the card (it no longer appears as
+            # pending) or the durable card row is gone. Never blind-resume: doing so
+            # bypassed the CAS and ran two graph turns concurrently on one thread.
+            return False, {
+                "error": "already_decided",
+                "detail": (
+                    f"Thread {identifier} is interrupted but has no pending approval card; "
+                    "refusing blind resume (card already claimed or expired)."
+                ),
+            }
+
+    # Recovery for a crash after the card was claimed/superseded but before the graph
+    # checkpointed the next node: continue the durable graph instead of refusing forever.
+    if (
+        decision.action in {"approve", "edit"}
+        and (
+            rec.get("decision_status") == "superseded"
+            or str(rec.get("decision_status") or "").startswith("claiming:")
+        )
+    ):
+        state_now = await engine.get_thread_state(rec["thread_id"])
+        next_nodes = state_now.get("next_nodes") or []
+        if next_nodes and next_nodes[0] != "await_owner_decision":
+            res = await engine.resume_hitl(thread_id=rec["thread_id"], decision=decision)
             return True, res
 
     if decision.action == "edit" and decision.recompute_only:
@@ -105,8 +166,15 @@ async def resume_hitl_decision(
         res = await engine.resume_hitl(thread_id=rec["thread_id"], decision=decision)
         return True, res
     except Exception as exc:  # noqa: BLE001
-        # Roll back claim to 'pending' ONLY if no writes occurred, or log failure safely
         logger.exception("HITL resume failed for %s: %s", rec["run_id"], redact_secrets(str(exc)))
+        # Roll the CAS back only when no external effect was committed, otherwise the
+        # card stays claimed and requires explicit owner reconciliation.
+        committed = any(
+            e.get("status") == "committed"
+            for e in ledger.list_effects(approval_id=rec.get("approval_id"))
+        )
+        if not committed:
+            ledger.release_hitl_claim(rec["run_id"])
         raise
 
 
@@ -494,18 +562,53 @@ async def handle_inbound(
             "customer_reply": "رسالتك فارغة. يمكنك كتابة طلبك أو إرسال رسالة صوتية وسأساعدك فوراً.",
         }
 
-    return await engine.process_message(
-        thread_id=thread_id,
-        customer_phone=message.user_ref,
-        customer_name=message.display_name,
-        text=clean_text,
-        channel=message.channel,
-        message_kind="audio" if message.kind == "audio" else "text",
-        audio_filename=message.audio_filename,
-        audio_bytes_b64=message.audio_bytes_b64,
-        transcript_hint=message.transcript_hint,
-        stt_provider_override=message.stt_provider_override,
-        run_id=run_id,
-        chat_id=message.chat_id,
-        is_owner=message.is_owner,
-    )
+    try:
+        return await engine.process_message(
+            thread_id=thread_id,
+            customer_phone=message.user_ref,
+            customer_name=message.display_name,
+            text=clean_text,
+            channel=message.channel,
+            message_kind="audio" if message.kind == "audio" else "text",
+            audio_filename=message.audio_filename,
+            audio_bytes_b64=message.audio_bytes_b64,
+            transcript_hint=message.transcript_hint,
+            stt_provider_override=message.stt_provider_override,
+            run_id=run_id,
+            chat_id=message.chat_id,
+            is_owner=message.is_owner,
+        )
+    except Exception as exc:  # noqa: BLE001
+        safe_err = redact_secrets(str(exc))[:240]
+        logger.exception("Inbound pipeline recovery [thread=%s]: %s", thread_id, safe_err)
+        ledger.append(
+            thread_id=thread_id,
+            run_id=run_id,
+            event_type="inbound_error_recovery",
+            actor="handle_inbound_boundary",
+            payload={"error_type": type(exc).__name__, "detail": safe_err},
+        )
+        from src.system2.responder import detect_reply_language
+
+        lang = detect_reply_language(clean_text)
+        recovery_reply = (
+            "I hit a brief hiccup processing that message — could you please repeat what you'd like to order or ask?"
+            if lang == "en"
+            else "صار عطل بسيط أثناء معالجة رسالتك، ممكن تعيد توضيح طلبك أو استفسارك وبساعدك فوراً؟"
+        )
+        return {
+            "thread_id": thread_id,
+            "run_id": run_id,
+            "status": "completed",
+            "interrupted": False,
+            "execution_path": "ERROR_RECOVERY",
+            "clarification_needed": True,
+            "customer_reply": recovery_reply,
+            "trace_events": [
+                {
+                    "step": "error_recovery",
+                    "error_type": type(exc).__name__,
+                    "detail": safe_err,
+                }
+            ],
+        }

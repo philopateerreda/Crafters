@@ -1,6 +1,6 @@
 # MicroCraft Agent Eval Report (SCRIPTED)
 
-- **Timestamp:** 2026-12-07T18:06:09.791631+00:00
+- **Timestamp:** 2026-12-08T13:17:37.281410+00:00
 - **Dataset:** `D:\progs\IDE\MainProjs\AI\microcraft\data\synthetic\unseen_v2.jsonl` (64 cases)
 - **Overall Gate:** `PASS`
 

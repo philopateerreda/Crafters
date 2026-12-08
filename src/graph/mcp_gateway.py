@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from fastmcp import Client
@@ -56,22 +57,43 @@ def _extract_result(res: Any) -> Any:
 
 
 class MCPToolGateway:
-    """Unified async gateway invoking MicroCraft's 4 FastMCP servers via FastMCP Client."""
+    """Unified async gateway invoking MicroCraft's 5 FastMCP servers via FastMCP Client."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         set_active_settings(settings)
         self._sheets_backend = SheetsBackend(settings)
+        # Static authoritative catalogs: cache per gateway (one per engine/process) with
+        # mtime+size invalidation so edits on disk still take effect.
+        self._menu_catalog_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
+        self._delivery_zones_cache: tuple[tuple[int, int], list[dict[str, Any]]] | None = None
+
+    @staticmethod
+    def _file_version(path: Path) -> tuple[int, int]:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
 
     async def read_menu_catalog(self) -> list[dict[str, Any]]:
+        path = self.settings.resolve_path(self.settings.menu_catalog_path)
+        version = self._file_version(path)
+        if self._menu_catalog_cache and self._menu_catalog_cache[0] == version:
+            return [dict(item) for item in self._menu_catalog_cache[1]]
         async with Client(sheets_mcp) as client:
             res = await client.call_tool("read_menu_catalog", {})
-            return list(_extract_result(res))
+            data = list(_extract_result(res))
+        self._menu_catalog_cache = (version, data)
+        return [dict(item) for item in data]
 
     async def read_delivery_zones(self) -> list[dict[str, Any]]:
+        path = self.settings.resolve_path(self.settings.delivery_zones_path)
+        version = self._file_version(path)
+        if self._delivery_zones_cache and self._delivery_zones_cache[0] == version:
+            return [dict(zone) for zone in self._delivery_zones_cache[1]]
         async with Client(sheets_mcp) as client:
             res = await client.call_tool("read_delivery_zones", {})
-            return list(_extract_result(res))
+            data = list(_extract_result(res))
+        self._delivery_zones_cache = (version, data)
+        return [dict(zone) for zone in data]
 
     async def read_inventory(self) -> dict[str, float]:
         async with Client(sheets_mcp) as client:

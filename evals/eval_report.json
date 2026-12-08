@@ -1,5 +1,5 @@
 {
-  "timestamp": "2026-12-07T17:53:51.444414+00:00",
+  "timestamp": "2026-12-08T13:17:20.038999+00:00",
   "dataset_path": "data/synthetic/eval_dataset_200.jsonl",
   "total_cases": 200,
   "system1_backend": "arabic_rule_router",
@@ -15,8 +15,8 @@
   "s1_accuracy": 99.0,
   "s1_brier": 0.00333,
   "s1_ece": 0.04921,
-  "s1_mean_ms": 0.11,
-  "s1_p95_ms": 0.19,
+  "s1_mean_ms": 0.1,
+  "s1_p95_ms": 0.11,
   "reliability_bins": [
     {
       "bin": "[0.7, 0.8]",

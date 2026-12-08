@@ -11,10 +11,8 @@ from pydantic import BaseModel, Field
 
 from contracts.schemas import (
     DeliveryMode,
-    DeliveryZone,
     ExtractedItem,
     MatchedOrderLine,
-    MenuCatalogItem,
 )
 from src.engine.inventory import InventoryEngine
 from src.engine.menu_matcher import MenuMatcher
@@ -330,14 +328,9 @@ class ToolRegistry:
         return await self.gateway.read_menu_catalog()
 
     async def _exec_lookup_zone_fee(self, args: dict[str, Any]) -> dict[str, Any]:
-        zones_raw = await self.gateway.read_delivery_zones()
-        matcher = MenuMatcher(
-            catalog_items=self.menu_matcher.catalog,
-            delivery_zones=[DeliveryZone.model_validate(z) for z in zones_raw],
-        )
-        zone = matcher.match_zone(args["zone_query"])
+        zone = self.menu_matcher.match_zone(args["zone_query"])
         if zone is None:
-            inquiries = matcher.search_zones_for_inquiry(args["zone_query"])
+            inquiries = self.menu_matcher.search_zones_for_inquiry(args["zone_query"])
             return {
                 "found": False,
                 "zone": None,
@@ -375,17 +368,11 @@ class ToolRegistry:
         return await self.gateway.list_orders(status=args.get("status"))
 
     async def _exec_match_menu(self, args: dict[str, Any]) -> dict[str, Any]:
-        catalog_raw = await self.gateway.read_menu_catalog()
-        zones_raw = await self.gateway.read_delivery_zones()
-        matcher = MenuMatcher(
-            catalog_items=[MenuCatalogItem.model_validate(i) for i in catalog_raw],
-            delivery_zones=[DeliveryZone.model_validate(z) for z in zones_raw],
-        )
         extracted = [ExtractedItem.model_validate(i) for i in args.get("items", [])]
         if extracted:
-            matched, unmatched = matcher.match_items(extracted)
+            matched, unmatched = self.menu_matcher.match_items(extracted)
             suggestions = (
-                [c.model_dump() for c in matcher.search_menu_for_inquiry(unmatched[0], top_k=3)]
+                [c.model_dump() for c in self.menu_matcher.search_menu_for_inquiry(unmatched[0], top_k=3)]
                 if unmatched
                 else []
             )
@@ -395,7 +382,7 @@ class ToolRegistry:
                 "alternatives": suggestions,
             }
         q = str(args.get("query_text") or "")
-        found = matcher.search_menu_for_inquiry(q, top_k=4)
+        found = self.menu_matcher.search_menu_for_inquiry(q, top_k=4)
         return {
             "matched_lines": [],
             "unmatched": [] if found else ([q] if q else []),

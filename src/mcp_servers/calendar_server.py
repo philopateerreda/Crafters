@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import sqlite3
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from contracts.mcp_contracts import (
     CalendarSlotCheckResponse,
 )
 from src.config import Settings, get_active_settings
+from src.sqlite_utils import connect_sqlite, ensure_wal_mode
 
 logger = logging.getLogger(__name__)
 
@@ -32,14 +34,11 @@ class CalendarBackend:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:
+            ensure_wal_mode(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS oven_bookings (
@@ -57,6 +56,9 @@ class CalendarBackend:
 
                 CREATE INDEX IF NOT EXISTS idx_oven_slots
                     ON oven_bookings(slot_start, slot_end, status);
+
+                CREATE INDEX IF NOT EXISTS idx_oven_confirmed_slot
+                    ON oven_bookings(slot_start) WHERE status = 'confirmed';
                 """
             )
 
@@ -193,9 +195,23 @@ class CalendarBackend:
 
 calendar_mcp = FastMCP("microcraft-calendar-mcp")
 
+_BACKEND_CACHE: dict[tuple[Any, ...], CalendarBackend] = {}
+_CACHE_LOCK = threading.Lock()
+
 
 def _backend() -> CalendarBackend:
-    return CalendarBackend(get_active_settings())
+    s = get_active_settings()
+    key = (str(s.sqlite_db_path), s.google_calendar_id, s.google_service_account_json)
+    backend = _BACKEND_CACHE.get(key)
+    if backend is None:
+        with _CACHE_LOCK:
+            backend = _BACKEND_CACHE.get(key)
+            if backend is None:
+                if len(_BACKEND_CACHE) > 32:
+                    _BACKEND_CACHE.clear()
+                backend = CalendarBackend(s)
+                _BACKEND_CACHE[key] = backend
+    return backend
 
 
 @calendar_mcp.tool

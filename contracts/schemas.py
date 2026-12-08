@@ -22,8 +22,22 @@ RouteDecision = Literal[
     "OWNER_ESCALATE",
     "S2_DISAMBIGUATE",
     "S2_EXTRACT_TO_ENGINE",
+    "ORDER_SLOT_FILL",
     "OWNER_OPS",
     "CHITCHAT_REPLY",
+]
+
+OrderAwaitingSlot = Literal[
+    "item",
+    "item_disambiguation",
+    "quantity",
+    "fulfillment_method",
+    "delivery_zone",
+    "delivery_address",
+    "requested_datetime",
+    "customer_contact",
+    "allergy_or_inscription",
+    "ready_for_hitl",
 ]
 
 ChannelType = Literal["telegram", "whatsapp", "console", "cli"]
@@ -125,12 +139,14 @@ class System2ExtractionResult(BaseModel):
     """Structured extraction from Tier 3 System 2 LLM or deterministic parser."""
 
     items: list[ExtractedItem] = Field(default_factory=list)
+    ambiguous_item_query: str | None = None
     delivery_mode: DeliveryMode = "unknown"
     delivery_zone_raw: str | None = None
     delivery_address_notes: str | None = None
     requested_date_raw: str | None = None
     requested_time_raw: str | None = None
     customer_name: str | None = None
+    customer_phone: str | None = None
     is_repeat_order: bool = False
     repeat_modifications: str | None = None
     is_edit_order: bool = False
@@ -143,6 +159,78 @@ class System2ExtractionResult(BaseModel):
     discount_request_ignored: bool = False
     model_used: str = "deterministic_fallback"
     repair_attempts: int = 0
+
+
+class OrderDraftItem(BaseModel):
+    """Confirmed catalog item held inside the durable multi-turn OrderDraft."""
+
+    sku: str
+    name_ar: str
+    name_en: str
+    variant: str | None = None
+    quantity: float = Field(default=1.0, gt=0.0)
+    custom_inscription: str | None = None
+    servings: int | None = None
+    allergy_exclusions: list[str] = Field(default_factory=list)
+
+
+class OrderDraft(BaseModel):
+    """Typed multi-turn order state persisted across LangGraph checkpoints."""
+
+    items: list[OrderDraftItem] = Field(default_factory=list)
+    ambiguous_item_query: str | None = None
+    ambiguous_candidates: list[dict[str, Any]] = Field(default_factory=list)
+    fulfillment_method: Literal["delivery", "pickup"] | None = None
+    delivery_zone: str | None = None
+    delivery_zone_id: str | None = None
+    delivery_address: str | None = None
+    requested_datetime: str | None = None
+    requested_date_raw: str | None = None
+    requested_time_raw: str | None = None
+    customer_name: str | None = None
+    customer_phone: str | None = None
+    allergy_flag: bool = False
+    allergy_notes: str | None = None
+    allergy_triggers: list[str] = Field(default_factory=list)
+    injection_detected: bool = False
+    discount_request_ignored: bool = False
+    awaiting_slot: OrderAwaitingSlot | None = None
+    last_bot_reply_hash: str | None = None
+    last_bot_reply: str | None = None
+    quantity_explicit: bool = True
+
+    def is_active(self) -> bool:
+        return bool(
+            self.items
+            or self.ambiguous_item_query
+            or self.fulfillment_method
+            or self.delivery_zone
+            or self.delivery_address
+            or self.requested_datetime
+            or self.requested_date_raw
+            or self.requested_time_raw
+            or self.allergy_flag
+        )
+
+    def missing_slots(self) -> list[str]:
+        missing: list[str] = []
+        if not self.items:
+            missing.append("item_disambiguation" if self.ambiguous_item_query else "items")
+        elif not self.quantity_explicit:
+            missing.append("quantity")
+
+        if self.fulfillment_method is None:
+            missing.append("fulfillment_method")
+        elif self.fulfillment_method == "delivery":
+            if not self.delivery_zone:
+                missing.append("delivery_zone")
+            if not (self.delivery_address or "").strip():
+                missing.append("delivery_address")
+
+        if not (self.requested_datetime or self.requested_date_raw or self.requested_time_raw):
+            missing.append("requested_datetime")
+
+        return missing
 
 
 class MenuCatalogItem(BaseModel):
@@ -273,6 +361,7 @@ class OwnerApprovalCard(BaseModel):
     existing_deposit_jod: float = 0.0
     delivery_mode: DeliveryMode = "unknown"
     delivery_zone: str | None = None
+    delivery_address: str | None = None
     actions: list[OwnerDecisionAction] = Field(
         default_factory=lambda: ["approve", "edit", "reject"]
     )

@@ -57,7 +57,7 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
             thread_id="adv-oven-conflict",
             customer_phone="0790000881",
             customer_name="عميل تعارض",
-            text="بدي 5 كيكات شوكو لعشرين نفر اليوم العصر توصيل عبدون",
+            text="بدي 5 كيكات شوكو لعشرين نفر اليوم العصر توصيل عبدون شارع 10 عمارة 5",
         )
         assert conflict["interrupted"] is True
         assert conflict["oven_slot"]["available"] is False
@@ -69,7 +69,7 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
             thread_id="adv-lead-conflict",
             customer_phone="0790000884",
             customer_name="عميل مستعجل",
-            text="بدي كيكة شوكو لعشرين نفر اليوم العصر توصيل عبدون",
+            text="بدي كيكة شوكو لعشرين نفر اليوم العصر توصيل عبدون شارع 10 عمارة 5",
         )
         assert lead_conflict["interrupted"] is True
         assert lead_conflict["oven_slot"]["available"] is False
@@ -92,7 +92,7 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
             thread_id="adv-arabizi",
             customer_phone="0790000883",
             customer_name="Rami",
-            text="bedi 2 kilo maamoul biltamer w 1 tray knafeh 3a abdoun bukra al3aser",
+            text="bedi 2 kilo maamoul biltamer w 1 tray knafeh 3a abdoun st 10 bldg 5 bukra al3aser",
         )
         assert arabizi["interrupted"] is True
         ids = {line["item_id"] for line in arabizi["matched_lines"]}

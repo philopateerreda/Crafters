@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -20,6 +21,7 @@ from contracts.mcp_contracts import (
     SendWhatsAppTextRequest,
 )
 from src.config import Settings, get_active_settings
+from src.sqlite_utils import connect_sqlite, ensure_wal_mode
 
 logger = logging.getLogger(__name__)
 
@@ -34,14 +36,11 @@ class WhatsAppBackend:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+        return connect_sqlite(self.db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:
+            ensure_wal_mode(conn)
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS whatsapp_outbox (
@@ -346,9 +345,28 @@ class WhatsAppBackend:
 
 whatsapp_mcp = FastMCP("microcraft-whatsapp-mcp")
 
+_BACKEND_CACHE: dict[tuple[Any, ...], WhatsAppBackend] = {}
+_CACHE_LOCK = threading.Lock()
+
 
 def _backend() -> WhatsAppBackend:
-    return WhatsAppBackend(get_active_settings())
+    s = get_active_settings()
+    key = (
+        str(s.sqlite_db_path),
+        s.whatsapp_phone_number_id,
+        s.whatsapp_access_token,
+        s.whatsapp_api_version,
+    )
+    backend = _BACKEND_CACHE.get(key)
+    if backend is None:
+        with _CACHE_LOCK:
+            backend = _BACKEND_CACHE.get(key)
+            if backend is None:
+                if len(_BACKEND_CACHE) > 32:
+                    _BACKEND_CACHE.clear()
+                backend = WhatsAppBackend(s)
+                _BACKEND_CACHE[key] = backend
+    return backend
 
 
 @whatsapp_mcp.tool

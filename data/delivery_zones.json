@@ -132,6 +132,24 @@
     "fee_jod": 0.0,
     "available": false,
     "estimated_minutes": 120,
-    "aliases": ["اربد", "إربد", "العقبة", "الكرك", "irbid"]
+    "aliases": ["اربد", "إربد", "irbid"]
+  },
+  {
+    "zone_id": "AQABA",
+    "name_ar": "العقبة",
+    "name_en": "Aqaba",
+    "fee_jod": 0.0,
+    "available": false,
+    "estimated_minutes": 240,
+    "aliases": ["العقبة", "عقبة", "عقبه", "aqaba"]
+  },
+  {
+    "zone_id": "KARAK",
+    "name_ar": "الكرك",
+    "name_en": "Karak",
+    "fee_jod": 0.0,
+    "available": false,
+    "estimated_minutes": 150,
+    "aliases": ["الكرك", "كرك", "karak"]
   }
 ]

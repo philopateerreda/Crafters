@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+@lru_cache(maxsize=1)
 def load_behavior_artifacts() -> dict[str, Any]:
     """Load versioned prompt, policy, phase-tool-map, and tool-schema artifacts."""
     prompts = json.loads((ARTIFACTS_DIR / "prompts_v1.json").read_text(encoding="utf-8"))

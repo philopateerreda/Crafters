@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import re
 from typing import Any
 
@@ -94,6 +95,21 @@ _CURRENCY_UNIT_CONTEXT = re.compile(
     r"(?:د\.أ|دينار|دنانير|جود|jod|عربون|إجمالي|اجمالي|مجموع|سعر|توصيل|متبقي|صينية|صواني|كيلو|حبة|حبات|سدر|كيكة|قطعة|×|x\b)",
     re.IGNORECASE,
 )
+_NUM_TOKEN_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
+_NUM_GROUP_RE = re.compile(r"\b(\d+(?:\.\d+)?)\b")
+_CLOCK_RE = re.compile(r"(?<!\d)\d{2}:\d{2}(?!\d)")
+_CLOCK_LOOSE_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?!\d)")
+_ISO_DATE_RE = re.compile(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)")
+_APPROVAL_ID_RE = re.compile(r"\b(?:ORD|APR|ESC|OPS|CAL)-[A-Za-z0-9\-]+\b")
+_INVOICE_URL_RE = re.compile(r"/api/invoices/[^\s]+")
+_AR_NUMBER_WORD_PATTERNS: list[tuple[str, float, re.Pattern[str]]] = [
+    (
+        word,
+        val,
+        re.compile(rf"(?<!\S){re.escape(word)}\s+(?:د\.أ|دينار|دنانير|صواني|صينية|كيلو)"),
+    )
+    for word, val in _AR_NUMBER_WORDS.items()
+]
 
 
 def _normalize_numeric_str(val: float) -> set[str]:
@@ -123,56 +139,56 @@ def verify_numeric_grounding(
         elif isinstance(val, str):
             norm_v = val.translate(ARABIC_DIGITS)
             grounded_tokens.add(norm_v)
-            for m in re.findall(r"\b\d+(?:\.\d+)?\b", norm_v):
+            for m in _NUM_TOKEN_RE.findall(norm_v):
                 grounded_tokens.add(m)
                 with_dot = float(m)
                 grounded_tokens |= _normalize_numeric_str(with_dot)
-            for t in re.findall(r"\b\d{2}:\d{2}\b", norm_v):
+            for t in _CLOCK_RE.findall(norm_v):
                 grounded_tokens.add(t)
-            for d in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", norm_v):
+            for d in _ISO_DATE_RE.findall(norm_v):
                 grounded_tokens.add(d)
         elif isinstance(val, (list, dict)):
             dumped = str(val).translate(ARABIC_DIGITS)
-            for m in re.findall(r"\b\d+(?:\.\d+)?\b", dumped):
+            for m in _NUM_TOKEN_RE.findall(dumped):
                 grounded_tokens.add(m)
                 grounded_tokens |= _normalize_numeric_str(float(m))
-            for t in re.findall(r"\b\d{2}:\d{2}\b", dumped):
+            for t in _CLOCK_RE.findall(dumped):
                 grounded_tokens.add(t)
-            for d in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", dumped):
+            for d in _ISO_DATE_RE.findall(dumped):
                 grounded_tokens.add(d)
 
     reply_clean = reply.translate(ARABIC_DIGITS)
     # Remove order/approval IDs and invoice URLs so hexadecimal/numeric IDs don't trigger false alerts
-    scrubbed = re.sub(r"\b(?:ORD|APR|ESC|OPS|CAL)-[A-Za-z0-9\-]+\b", " ", reply_clean)
-    scrubbed = re.sub(r"/api/invoices/[^\s]+", " ", scrubbed)
+    scrubbed = _APPROVAL_ID_RE.sub(" ", reply_clean)
+    scrubbed = _INVOICE_URL_RE.sub(" ", scrubbed)
 
     ungrounded: list[str] = []
 
     # 1. Explicit ISO dates in reply
-    for d in re.findall(r"\b\d{4}-\d{2}-\d{2}\b", scrubbed):
+    for d in _ISO_DATE_RE.findall(scrubbed):
         if d not in grounded_tokens:
             ungrounded.append(d)
 
     # 2. Explicit clock times HH:MM in reply
-    for t in re.findall(r"\b\d{1,2}:\d{2}\b", scrubbed):
+    for t in _CLOCK_LOOSE_RE.findall(scrubbed):
         hh_mm = t.zfill(5)
         if hh_mm not in grounded_tokens and t not in grounded_tokens:
             ungrounded.append(t)
 
     # 3. Numbers adjacent to price/fee/deposit/quantity contexts
-    for m in re.finditer(r"\b(\d+(?:\.\d+)?)\b", scrubbed):
+    for m in _NUM_GROUP_RE.finditer(scrubbed):
         num_str = m.group(1)
         start, end = max(0, m.start() - 28), min(len(scrubbed), m.end() + 28)
         window = scrubbed[start:end]
         # Skip already-checked date/time substrings
         if (
-            re.search(r"\d{4}-\d{2}-\d{2}", window)
+            _ISO_DATE_RE.search(window)
             and num_str in window
-            and any(num_str in dt for dt in re.findall(r"\d{4}-\d{2}-\d{2}", window) if dt in grounded_tokens)
+            and any(num_str in dt for dt in _ISO_DATE_RE.findall(window) if dt in grounded_tokens)
         ):
             continue
-        if re.search(r"\b\d{1,2}:\d{2}\b", window) and any(
-            num_str in tm for tm in re.findall(r"\b\d{1,2}:\d{2}\b", window) if tm.zfill(5) in grounded_tokens or tm in grounded_tokens
+        if _CLOCK_LOOSE_RE.search(window) and any(
+            num_str in tm for tm in _CLOCK_LOOSE_RE.findall(window) if tm.zfill(5) in grounded_tokens or tm in grounded_tokens
         ):
             continue
         if _CURRENCY_UNIT_CONTEXT.search(window):
@@ -181,9 +197,8 @@ def verify_numeric_grounding(
                 ungrounded.append(num_str)
 
     # 4. Spelled-out Arabic number words immediately preceding currency/unit
-    for word, val in _AR_NUMBER_WORDS.items():
-        pat = rf"(?<!\S){re.escape(word)}\s+(?:د\.أ|دينار|دنانير|صواني|صينية|كيلو)"
-        if re.search(pat, scrubbed):
+    for word, val, pattern in _AR_NUMBER_WORD_PATTERNS:
+        if pattern.search(scrubbed):
             cand_norms = _normalize_numeric_str(val)
             if not (cand_norms & grounded_tokens):
                 ungrounded.append(word)
@@ -266,10 +281,12 @@ class PlanExecutor:
             if not ready:
                 raise PlannerStuckError("Plan DAG stalled: unsatisfied step dependencies")
 
-            async def _run_one(step: PlanStep) -> tuple[str, Any]:
+            # Phase 1 (synchronous): hydrate, guard, and announce the whole wave.
+            # Phase 2: execute the wave concurrently.
+            prepared: list[tuple[PlanStep, dict[str, Any], str]] = []
+            for step in ready:
                 watchdog.record_step(1)
                 hydrated_args = _resolve_step_refs(step.args, step_outputs)
-                # Drop explicit None refs if optional (e.g. zone_id=None)
                 ok, err = self.guard_chain.check(step.tool, hydrated_args, ctx)
                 if not ok:
                     self.broadcaster.emit(
@@ -281,7 +298,6 @@ class PlanExecutor:
                         payload={"step_id": step.id, "tool": step.tool, "reason": err},
                     )
                     raise PermissionError(err or "Guard blocked tool")
-
                 a_hash = stable_args_hash(hydrated_args)
                 self.broadcaster.emit(
                     event_type="tool_called",
@@ -291,6 +307,11 @@ class PlanExecutor:
                     model_id=plan.model_used,
                     payload={"step_id": step.id, "tool": step.tool, "args_hash": a_hash},
                 )
+                prepared.append((step, hydrated_args, a_hash))
+
+            async def _run_prepared(
+                step: PlanStep, hydrated_args: dict[str, Any], a_hash: str
+            ) -> tuple[str, Any]:
                 result = await self.registry.invoke(step.tool, hydrated_args)
                 self._record_step_facts(
                     thread_id=thread_id,
@@ -309,14 +330,16 @@ class PlanExecutor:
                 )
                 return step.id, result
 
-            batch_results = await asyncio.gather(*(_run_one(s) for s in ready))
+            batch_results = await asyncio.gather(
+                *(_run_prepared(step, args, a_hash) for step, args, a_hash in prepared)
+            )
             for sid, res in batch_results:
                 step_outputs[sid] = res
                 remaining.pop(sid, None)
 
         return step_outputs
 
-    def _record_step_facts(
+    def _step_fact_rows(
         self,
         *,
         thread_id: str,
@@ -324,18 +347,25 @@ class PlanExecutor:
         tool_name: str,
         args_hash: str,
         result: Any,
-    ) -> None:
-        """Persist structured tool outputs into `fact_ledger` with full provenance."""
-        if not isinstance(result, dict):
-            self.ledger.record_fact(
-                thread_id=thread_id,
-                plan_id=plan_id,
-                fact_key=tool_name,
-                value=result,
-                tool_name=tool_name,
-                args_hash=args_hash,
+    ) -> list[dict[str, Any]]:
+        """Build provenance-tagged fact rows for one executed tool result."""
+        rows: list[dict[str, Any]] = []
+
+        def add(fact_key: str, value: Any) -> None:
+            rows.append(
+                {
+                    "thread_id": thread_id,
+                    "plan_id": plan_id,
+                    "fact_key": fact_key,
+                    "value": value,
+                    "tool_name": tool_name,
+                    "args_hash": args_hash,
+                }
             )
-            return
+
+        if not isinstance(result, dict):
+            add(tool_name, result)
+            return rows
 
         if tool_name == "price_order":
             for fk in (
@@ -347,96 +377,64 @@ class PlanExecutor:
                 "discount_applied_jod",
             ):
                 if fk in result:
-                    self.ledger.record_fact(
-                        thread_id=thread_id,
-                        plan_id=plan_id,
-                        fact_key=fk,
-                        value=result[fk],
-                        tool_name=tool_name,
-                        args_hash=args_hash,
-                    )
+                    add(fk, result[fk])
         elif tool_name == "match_menu":
             for line in result.get("matched_lines") or []:
-                self.ledger.record_fact(
-                    thread_id=thread_id,
-                    plan_id=plan_id,
-                    fact_key=f"item:{line['item_id']}",
-                    value={
+                add(
+                    f"item:{line['item_id']}",
+                    {
                         "name_ar": line["name_ar"],
                         "quantity": line["quantity"],
                         "unit_price_jod": line["unit_price_jod"],
                         "line_total_jod": line["line_total_jod"],
                     },
-                    tool_name=tool_name,
-                    args_hash=args_hash,
                 )
             for item in result.get("inquiry_matches") or []:
-                self.ledger.record_fact(
-                    thread_id=thread_id,
-                    plan_id=plan_id,
-                    fact_key=f"catalog:{item['item_id']}",
-                    value={"name_ar": item["name_ar"], "price_jod": item["price_jod"]},
-                    tool_name=tool_name,
-                    args_hash=args_hash,
+                add(
+                    f"catalog:{item['item_id']}",
+                    {"name_ar": item["name_ar"], "price_jod": item["price_jod"]},
                 )
         elif tool_name == "lookup_zone_fee":
             z = result.get("zone")
             if isinstance(z, dict):
-                self.ledger.record_fact(
-                    thread_id=thread_id,
-                    plan_id=plan_id,
-                    fact_key=f"zone:{z['zone_id']}",
-                    value={
+                add(
+                    f"zone:{z['zone_id']}",
+                    {
                         "name_ar": z["name_ar"],
                         "fee_jod": z["fee_jod"],
                         "available": z["available"],
                     },
-                    tool_name=tool_name,
-                    args_hash=args_hash,
                 )
         elif tool_name == "check_bom":
-            self.ledger.record_fact(
-                thread_id=thread_id,
-                plan_id=plan_id,
-                fact_key="bom_sufficient",
-                value=bool(result.get("sufficient", True)),
-                tool_name=tool_name,
-                args_hash=args_hash,
-            )
-            self.ledger.record_fact(
-                thread_id=thread_id,
-                plan_id=plan_id,
-                fact_key="bom_shortages_count",
-                value=len(result.get("shortages") or []),
-                tool_name=tool_name,
-                args_hash=args_hash,
-            )
+            add("bom_sufficient", bool(result.get("sufficient", True)))
+            add("bom_shortages_count", len(result.get("shortages") or []))
         elif tool_name == "find_oven_slots":
-            self.ledger.record_fact(
-                thread_id=thread_id,
-                plan_id=plan_id,
-                fact_key="oven_slot_start",
-                value=result.get("requested_slot_start"),
-                tool_name=tool_name,
-                args_hash=args_hash,
-            )
-            self.ledger.record_fact(
-                thread_id=thread_id,
-                plan_id=plan_id,
-                fact_key="oven_slot_available",
-                value=bool(result.get("available", False)),
-                tool_name=tool_name,
-                args_hash=args_hash,
-            )
+            add("oven_slot_start", result.get("requested_slot_start"))
+            add("oven_slot_available", bool(result.get("available", False)))
         elif tool_name == "nearest_slots":
-            self.ledger.record_fact(
+            add("nearest_slots", result.get("suggested_slots") or [])
+
+        return rows
+
+    def _record_step_facts(
+        self,
+        *,
+        thread_id: str,
+        plan_id: str,
+        tool_name: str,
+        args_hash: str,
+        result: Any,
+    ) -> None:
+        """Persist structured tool outputs into `fact_ledger` (one transaction)."""
+        self.ledger.record_facts_batch(
+            self._step_fact_rows(
                 thread_id=thread_id,
                 plan_id=plan_id,
-                fact_key="nearest_slots",
-                value=result.get("suggested_slots") or [],
                 tool_name=tool_name,
                 args_hash=args_hash,
+                result=result,
             )
+        )
 
     async def enforce_mandatory_skeleton(
         self,
@@ -470,55 +468,57 @@ class PlanExecutor:
         lines_dicts = [m.model_dump() for m in matched_lines]
         out: dict[str, Any] = {}
 
-        # Always recompute from trusted matched_lines: planner-step facts are untrusted inputs
-        # and must never preempt deterministic pricing/BOM/slot math.
-        watchdog.record_step(1)
-        p_args = {
-            "lines": lines_dicts,
-            "delivery_mode": delivery_mode,
-            "zone_id": zone.zone_id if zone else None,
-        }
-        ok, err = self.guard_chain.check("price_order", p_args, ctx)
-        if not ok:
-            raise PermissionError(err or "Skeleton price_order blocked")
-        p_res = await self.registry.invoke("price_order", p_args)
-        self._record_step_facts(
-            thread_id=thread_id,
-            plan_id=plan.plan_id,
-            tool_name="price_order",
-            args_hash=stable_args_hash(p_args),
-            result=p_res,
+        # Price, BOM, and slot depend only on matched_lines/zone/date; they are
+        # independent and run concurrently. Facts are written once afterwards.
+        watchdog.record_step(3)
+
+        async def _price() -> tuple[dict[str, Any], dict[str, Any]]:
+            p_args = {
+                "lines": lines_dicts,
+                "delivery_mode": delivery_mode,
+                "zone_id": zone.zone_id if zone else None,
+            }
+            ok, err = self.guard_chain.check("price_order", p_args, ctx)
+            if not ok:
+                raise PermissionError(err or "Skeleton price_order blocked")
+            return await self.registry.invoke("price_order", p_args), p_args
+
+        async def _bom() -> tuple[dict[str, Any], dict[str, Any]]:
+            b_args = {"lines": lines_dicts}
+            ok, err = self.guard_chain.check("check_bom", b_args, ctx)
+            if not ok:
+                raise PermissionError(err or "Skeleton check_bom blocked")
+            return await self.registry.invoke("check_bom", b_args), b_args
+
+        async def _slot() -> tuple[dict[str, Any], dict[str, Any]]:
+            s_args = {"lines": lines_dicts, "date_raw": date_raw, "time_raw": time_raw}
+            ok, err = self.guard_chain.check("find_oven_slots", s_args, ctx)
+            if not ok:
+                raise PermissionError(err or "Skeleton find_oven_slots blocked")
+            return await self.registry.invoke("find_oven_slots", s_args), s_args
+
+        (p_res, p_args), (b_res, b_args), (s_res, s_args) = await asyncio.gather(
+            _price(), _bom(), _slot()
         )
+
+        fact_rows: list[dict[str, Any]] = []
+        for tool_name, tool_args, tool_res in (
+            ("price_order", p_args, p_res),
+            ("check_bom", b_args, b_res),
+            ("find_oven_slots", s_args, s_res),
+        ):
+            fact_rows.extend(
+                self._step_fact_rows(
+                    thread_id=thread_id,
+                    plan_id=plan.plan_id,
+                    tool_name=tool_name,
+                    args_hash=stable_args_hash(tool_args),
+                    result=tool_res,
+                )
+            )
+        self.ledger.record_facts_batch(fact_rows)
         out["pricing"] = p_res
-
-        watchdog.record_step(1)
-        b_args = {"lines": lines_dicts}
-        ok, err = self.guard_chain.check("check_bom", b_args, ctx)
-        if not ok:
-            raise PermissionError(err or "Skeleton check_bom blocked")
-        b_res = await self.registry.invoke("check_bom", b_args)
-        self._record_step_facts(
-            thread_id=thread_id,
-            plan_id=plan.plan_id,
-            tool_name="check_bom",
-            args_hash=stable_args_hash(b_args),
-            result=b_res,
-        )
         out["inventory_check"] = b_res
-
-        watchdog.record_step(1)
-        s_args = {"lines": lines_dicts, "date_raw": date_raw, "time_raw": time_raw}
-        ok, err = self.guard_chain.check("find_oven_slots", s_args, ctx)
-        if not ok:
-            raise PermissionError(err or "Skeleton find_oven_slots blocked")
-        s_res = await self.registry.invoke("find_oven_slots", s_args)
-        self._record_step_facts(
-            thread_id=thread_id,
-            plan_id=plan.plan_id,
-            tool_name="find_oven_slots",
-            args_hash=stable_args_hash(s_args),
-            result=s_res,
-        )
         out["oven_slot"] = s_res
 
         return out
@@ -605,7 +605,9 @@ class PlanExecutor:
                     tmp_settings = self.settings.model_copy(
                         update={"invoice_output_dir": tmp_inv_dir}
                     )
-                    tmp_res = InvoiceBackend(tmp_settings).generate_arabic_pdf(inv_req)
+                    tmp_res = await asyncio.to_thread(
+                        InvoiceBackend(tmp_settings).generate_arabic_pdf, inv_req
+                    )
                     pdf_preview_bytes = tmp_res.file_size_bytes
                 checks.append({"check": "pdf_in_memory_render", "ok": pdf_preview_bytes > 500, "bytes": pdf_preview_bytes})
             except Exception as exc:  # noqa: BLE001
@@ -655,6 +657,7 @@ class PlanExecutor:
                         status="cancelled_pending_owner",
                         delivery_mode=delivery_mode,
                         delivery_zone=card.delivery_zone,
+                        delivery_address=card.delivery_address,
                         scheduled_slot_start=slot_start,
                         scheduled_slot_end=slot_end,
                         lines=card.lines,
@@ -696,6 +699,7 @@ class PlanExecutor:
                     customer_phone=card.customer_phone,
                     delivery_mode=delivery_mode,
                     delivery_zone=card.delivery_zone,
+                    delivery_address=card.delivery_address,
                     scheduled_slot_start=slot_start,
                     lines=card.lines,
                     pricing=final_pricing,
@@ -733,6 +737,7 @@ class PlanExecutor:
                     status="confirmed",
                     delivery_mode=delivery_mode,
                     delivery_zone=card.delivery_zone,
+                    delivery_address=card.delivery_address,
                     scheduled_slot_start=slot_start,
                     scheduled_slot_end=slot_end,
                     lines=card.lines,
@@ -823,12 +828,21 @@ class PlanExecutor:
             raise RuntimeError("Simulated crash after book_oven_slot for D7 recovery test")
 
         # Effect 5 & 6: Customer notification + Invoice PDF send
-        reply = reply_builder(
-            card=card,
-            decision=decision,
-            final_pricing=final_pricing,
-            invoice_url=(invoice_res or {}).get("pdf_url"),
-        )
+        if inspect.iscoroutinefunction(reply_builder):
+            reply = await reply_builder(
+                card=card,
+                decision=decision,
+                final_pricing=final_pricing,
+                invoice_url=(invoice_res or {}).get("pdf_url"),
+            )
+        else:
+            reply = await asyncio.to_thread(
+                reply_builder,
+                card=card,
+                decision=decision,
+                final_pricing=final_pricing,
+                invoice_url=(invoice_res or {}).get("pdf_url"),
+            )
         eff5_state = self.ledger.claim_effect(
             run_id=card.run_id,
             approval_id=card.approval_id,
@@ -960,7 +974,9 @@ class PlanExecutor:
         compensating: list[str] = []
 
         # 1. Read back order from Sheets/SQLite
-        orders = await gateway.list_orders()
+        orders, bookings = await asyncio.gather(
+            gateway.list_orders(), gateway.list_oven_bookings()
+        )
         found_order = next((o for o in orders if o.get("order_id") == order_id), None)
         if found_order and found_order.get("status") == "confirmed":
             checks.append({"target": "orders_store", "ok": True, "order_id": order_id})
@@ -970,7 +986,6 @@ class PlanExecutor:
             compensating.append(f"Retry upsert_order for {order_id}")
 
         # 2. Read back oven booking from Calendar
-        bookings = await gateway.list_oven_bookings()
         found_booking = next((b for b in bookings if b.get("order_id") == order_id), None)
         if found_booking:
             checks.append(

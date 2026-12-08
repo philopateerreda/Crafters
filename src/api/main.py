@@ -329,18 +329,26 @@ def create_app(
         async def _event_stream():
             try:
                 yield "retry: 2000\n\n"
-                for idx, evt in enumerate(broadcaster.get_history(thread_id)):
+                history = broadcaster.get_history(thread_id)
+                last_seq = 0
+                for idx, evt in enumerate(history):
+                    last_seq = max(last_seq, int(evt.get("seq") or 0))
                     payload = json.dumps(evt, ensure_ascii=False, default=str)
                     yield f"id: {idx}\nevent: {evt.get('event_type', 'message')}\ndata: {payload}\n\n"
                 if once:
                     return
-                seq = len(broadcaster.get_history(thread_id))
+                seq = len(history)
                 while not await request.is_disconnected():
                     try:
                         evt = await asyncio.wait_for(queue.get(), timeout=15.0)
                     except TimeoutError:
                         yield ": keepalive\n\n"
                         continue
+                    # Events emitted between subscribe() and history snapshot are in both;
+                    # skip them to avoid duplicated SSE frames.
+                    if int(evt.get("seq") or 0) <= last_seq:
+                        continue
+                    last_seq = int(evt.get("seq") or last_seq)
                     payload = json.dumps(evt, ensure_ascii=False, default=str)
                     yield f"id: {seq}\nevent: {evt.get('event_type', 'message')}\ndata: {payload}\n\n"
                     seq += 1

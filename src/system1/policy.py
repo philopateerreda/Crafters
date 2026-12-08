@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from contracts.schemas import PolicyDecision, System1TriageResult
 from src.engine.menu_matcher import normalize_arabic
@@ -90,9 +91,56 @@ def detect_allergy_triggers(text: str) -> list[str]:
     return triggers
 
 
+def _is_explicit_side_question(raw_text: str) -> bool:
+    """Detect explicit mid-order price/delivery/availability questions vs slot-fill fragments."""
+    norm = normalize_arabic(raw_text)
+    low = raw_text.lower()
+    question_markers = (
+        "قديش",
+        "بكم",
+        "كم سعر",
+        "كم التوصيل",
+        "بتوصلوا",
+        "في توصيل",
+        "شو عندكم",
+        "عندكم",
+        "في عندكم",
+        "how much",
+        "price",
+        "do you have",
+        "deliver to",
+        "is delivery",
+        "2adeish",
+        "bkm",
+    )
+    commitment_or_flip_markers = (
+        "بدي",
+        "عاوز",
+        "عاوزه",
+        "عاوزها",
+        "احجز",
+        "اطلب",
+        "ابعتولي",
+        "خليها",
+        "خليهم",
+        "لا خلص",
+        "بدل",
+        "make it",
+        "switch",
+        "instead",
+        "actually",
+    )
+    has_q = ("?" in raw_text or "؟" in raw_text) or any(
+        m in norm or m in low for m in question_markers
+    )
+    has_commit = any(m in norm or m in low for m in commitment_or_flip_markers)
+    return has_q and not has_commit
+
+
 def evaluate_routing_policy(
     triage: System1TriageResult,
     raw_text: str,
+    draft_context: dict[str, Any] | None = None,
 ) -> PolicyDecision:
     """Enforce exact deterministic priority routing over System 1 triage scores.
 
@@ -122,6 +170,7 @@ def evaluate_routing_policy(
 
     max_prob = max(triage.intent_probs.values()) if triage.intent_probs else 0.0
     compound_multi = is_compound_multi_intent(raw_text)
+    has_active_draft = bool((draft_context or {}).get("has_active_draft"))
 
     # Compound multi-intent turns (e.g. order + inquiry + cancel) must enter the Agent Planner
     # rather than short-circuiting to pure ESCALATE or pure FAST_INQUIRY.
@@ -159,7 +208,7 @@ def evaluate_routing_policy(
     ))
     if allergy_flag and (
         triage.intent in {"price_or_delivery_inquiry", "out_of_scope_or_chitchat"}
-        or triage.abstained
+        or (triage.abstained and not has_active_draft)
         or safety_question_markers
     ):
         reasons.append("Food-safety/allergy question escalated for mandatory Owner review")
@@ -176,6 +225,30 @@ def evaluate_routing_policy(
         reasons.append("Owner operational command routed to OWNER_OPS")
         return PolicyDecision(
             route="OWNER_OPS",
+            allergy_flag=allergy_flag,
+            allergy_triggers=merged_triggers,
+            max_prob=max_prob,
+            reasons=reasons,
+        )
+
+    # Priority 3.5: Context-aware active OrderDraft routing (ORDER_SLOT_FILL vs mid-order digression)
+    if has_active_draft:
+        if _is_explicit_side_question(raw_text) and not allergy_flag:
+            reasons.append("Active draft mid-order digression routed to FAST_INQUIRY with draft preservation")
+            return PolicyDecision(
+                route="FAST_INQUIRY",
+                allergy_flag=False,
+                allergy_triggers=[],
+                max_prob=max_prob,
+                reasons=reasons,
+            )
+        awaiting = (draft_context or {}).get("awaiting_slot")
+        missing = (draft_context or {}).get("missing_slots") or []
+        reasons.append(
+            f"Active draft present (awaiting_slot={awaiting}, missing={missing}) -> ORDER_SLOT_FILL"
+        )
+        return PolicyDecision(
+            route="ORDER_SLOT_FILL",
             allergy_flag=allergy_flag,
             allergy_triggers=merged_triggers,
             max_prob=max_prob,

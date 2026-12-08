@@ -33,7 +33,7 @@ async def test_hitl_survives_process_restart_and_prevents_duplicate_cards(tmp_pa
         run_id=run_id,
         customer_phone="0790000020",
         customer_name="عمر حداد",
-        text="بدي كيكة شوكو لعشرين نفر لبكرا العصر توصيل على عبدون",
+        text="بدي كيكة شوكو لعشرين نفر لبكرا العصر توصيل على عبدون شارع 10 عمارة 5",
         channel="whatsapp",
     )
     assert res1["interrupted"] is True

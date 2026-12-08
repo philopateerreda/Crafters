@@ -99,7 +99,7 @@ def _load_cases(dataset_arg: str | None) -> tuple[list[dict[str, Any]], str]:
             "id": "AGT-BASE-04",
             "phone": "0790000013",
             "customer_name": "ليلى",
-            "text_ar": "بدي ٢ كنافة ناعمة لعبدون بكرا ٥ العصر، وقديش التوصيل لعبدون، والغي طلبي القديم",
+            "text_ar": "بدي ٢ كنافة ناعمة لعبدون شارع 10 عمارة 5 بكرا ٥ العصر، وقديش التوصيل لعبدون، والغي طلبي القديم",
             "expected_outcome": "escalated_with_valid_hitl",
             "approve_after": False,
         },
