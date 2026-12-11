@@ -309,13 +309,11 @@ class MicroCraftNodes:
         missing_slots: list[str],
         zone_fee_jod: float | None = None,
         item_prices: dict[str, float] | None = None,
-        needs_name_hint: bool = False,
         chat_history: list[dict[str, str]] | None = None,
         gate_decision: SlotGateDecision | None = None,
         supported_zones: list[DeliveryZone] | None = None,
         ambiguous_candidates: list[MenuCatalogItem] | None = None,
     ) -> tuple[str, bool]:
-        _ = needs_name_hint
         prev_reply = (prior_draft.last_bot_reply or "").strip()
         prev_hash = prior_draft.last_bot_reply_hash or ""
         if not prev_reply:
@@ -323,72 +321,42 @@ class MicroCraftNodes:
 
         cand_hash = compute_reply_hash(candidate_reply)
         sim = float(fuzz.ratio(normalize_arabic(candidate_reply), normalize_arabic(prev_reply)))
-        if cand_hash != prev_hash and sim < 88.0:
-            return candidate_reply, False
-        if not user_gave_new_info and cand_hash != prev_hash and sim < 95.0:
+        threshold = 88.0 if user_gave_new_info else 95.0
+        if cand_hash != prev_hash and sim < threshold:
             return candidate_reply, False
 
         lang = detect_reply_language(raw_text, chat_history)
         zones_arg = supported_zones or self.menu_matcher.zones
+        target = (
+            gate_decision.target_slot
+            if gate_decision and gate_decision.target_slot
+            else (missing_slots[0] if missing_slots else "item")
+        )
+        next_count = (gate_decision.ask_count if gate_decision else int(merged_draft.slot_ask_counts.get(target, 0))) + 1
         if gate_decision is not None and gate_decision.action == "UNSUPPORTED_ZONE":
             repaired = render_unsupported_zone_message(
                 gate_decision.rejected_zone_query or (merged_draft.rejected_zone_query or ""),
                 zones_arg,
                 lang=lang,
-                ask_count=gate_decision.ask_count + 1,
+                ask_count=next_count,
             )
-        elif gate_decision is not None and gate_decision.target_slot:
-            ack = self.s2_responder._acknowledge_captured_summary(
-                merged_draft,
-                zone_fee_jod=zone_fee_jod,
-                item_prices=item_prices,
-                lang=lang,
-            )
+        else:
             q_part = render_slot_question(
-                gate_decision.target_slot,
+                target,
                 lang=lang,
-                ask_count=gate_decision.ask_count + 1,
+                ask_count=next_count,
                 draft=merged_draft,
                 ambiguous_candidates=ambiguous_candidates,
                 supported_zones=zones_arg,
             )
-            repaired = f"{ack}\n{q_part}".strip() if ack and user_gave_new_info else q_part
-        elif merged_draft.ambiguous_item_query and not merged_draft.items:
-            cands = ambiguous_candidates or (
-                self.menu_matcher.is_ambiguous_item_query(merged_draft.ambiguous_item_query) or []
+            ack = (
+                self.s2_responder._acknowledge_captured_summary(
+                    merged_draft, zone_fee_jod=zone_fee_jod, item_prices=item_prices, lang=lang
+                )
+                if user_gave_new_info
+                else ""
             )
-            repaired = render_slot_question(
-                "item_disambiguation",
-                lang=lang,
-                ask_count=int(merged_draft.slot_ask_counts.get("item_disambiguation", 0)) + 1,
-                draft=merged_draft,
-                ambiguous_candidates=cands,
-            )
-        else:
-            target = missing_slots[0] if missing_slots else "item"
-            repaired = render_slot_question(
-                target,
-                lang=lang,
-                ask_count=int(merged_draft.slot_ask_counts.get(target, 0)) + 1,
-                draft=merged_draft,
-                supported_zones=zones_arg,
-            )
-
-        if compute_reply_hash(repaired) == prev_hash or (
-            float(fuzz.ratio(normalize_arabic(repaired), normalize_arabic(prev_reply))) >= 95.0
-        ):
-            target = (
-                gate_decision.target_slot
-                if gate_decision and gate_decision.target_slot
-                else (missing_slots[0] if missing_slots else "item")
-            )
-            hint = (
-                f" ({render_slot_question(target, lang=lang, ask_count=2, draft=merged_draft, supported_zones=zones_arg)})"
-                if lang == "en"
-                else f" ({render_slot_question(target, lang=lang, ask_count=2, draft=merged_draft, supported_zones=zones_arg)})"
-            )
-            if hint not in repaired:
-                repaired = f"{repaired}\n{hint.strip()}".strip()
+            repaired = f"{ack}\n{q_part}".strip() if ack else q_part
         return repaired, True
 
     @staticmethod
@@ -662,10 +630,85 @@ class MicroCraftNodes:
         }
 
     async def fast_inquiry_node(self, state: MicroCraftState) -> dict[str, Any]:
-        """Path 1 (3 steps, zero HITL): Read-only Menu & Zones MCP lookup + grounded reply."""
+        """Path 1 (3 steps, zero HITL): Read-only Menu/Zones or Order-Status lookup."""
         text = state.get("raw_input_text", "")
         active_draft = self._load_order_draft(state)
         plan_id = f"plan-{uuid.uuid4().hex[:10]}"
+        norm_q = normalize_arabic(text)
+        low_q = text.lower()
+        is_status_query = any(
+            m in norm_q or m in low_q
+            for m in (
+                "ايه اللي حصل",
+                "اتاكد",
+                "حاله الطلب",
+                "وين طلبي",
+                "فين طلبي",
+                "order status",
+                "what happened to my order",
+                "did my order",
+                "لل order",
+            )
+        )
+        if is_status_query:
+            lang = detect_reply_language(text, state.get("chat_history"))
+            pending = self.ledger.get_pending_approval_for_thread(state["thread_id"])
+            thread_recs = self.ledger.get_thread_records(state["thread_id"])
+            last_decision_rec = next(
+                (
+                    r
+                    for r in reversed(thread_recs)
+                    if r.event_type in {"owner_approved_writes", "owner_rejected"}
+                ),
+                None,
+            )
+            last_order = await self.gateway.read_customer_last_order(state["customer_phone"])
+            if pending:
+                card = pending.get("card") or {}
+                aid = card.get("approval_id") or pending.get("approval_id") or ""
+                reply = (
+                    f"Your order ({aid}) is still pending bakery owner approval."
+                    if lang == "en"
+                    else f"طلبك ({aid}) ما زال بانتظار موافقة مالك المخبز."
+                )
+            elif last_decision_rec and last_decision_rec.event_type == "owner_rejected":
+                aid = str(last_decision_rec.payload.get("approval_id") or "")
+                reason = str(last_decision_rec.payload.get("reason") or "")
+                if lang == "en":
+                    reply = f"Your last order ({aid}) was not confirmed by the owner" + (
+                        f" ({reason}). Would you like to place a new order?"
+                        if reason
+                        else ". Would you like to place a new order?"
+                    )
+                else:
+                    reply = f"آخر طلب لك ({aid}) لم يتم اعتماده من المالك" + (
+                        f" ({reason}). بتحب نجهز طلب جديد؟" if reason else ". بتحب نجهز طلب جديد؟"
+                    )
+            elif last_order:
+                oid = str(last_order.get("order_id") or "")
+                status_val = str(last_order.get("status") or "confirmed")
+                total_val = float(last_order.get("total_jod") or 0.0)
+                reply = (
+                    f"Your latest order ({oid}) is {status_val} (Total: {total_val:.2f} JOD)."
+                    if lang == "en"
+                    else f"آخر طلب لك ({oid}) حالته: {status_val} (الإجمالي: {total_val:.2f} د.أ)."
+                )
+            else:
+                reply = (
+                    "You don't have a confirmed or pending order on file yet. What would you like to order?"
+                    if lang == "en"
+                    else "ما في طلب مسجل أو قيد المراجعة حالياً. شو بتحب تطلب اليوم؟"
+                )
+            dispatches = await self._maybe_send_whatsapp_reply(state, reply)
+            return {
+                "active_plan_id": plan_id,
+                "execution_path": "FAST_INQUIRY",
+                "customer_reply": reply,
+                "whatsapp_dispatches": dispatches,
+                "chat_history": [{"role": "assistant", "text": reply}],
+                "trace_events": [{"step": "fast_inquiry", "mode": "order_status", "hitl_bypassed": True}],
+            }
+
         catalog_raw, zones_raw = await asyncio.gather(
             self.gateway.read_menu_catalog(),
             self.gateway.read_delivery_zones(),
@@ -674,7 +717,7 @@ class MicroCraftNodes:
             catalog_items=[MenuCatalogItem.model_validate(i) for i in catalog_raw],
             delivery_zones=[DeliveryZone.model_validate(z) for z in zones_raw],
         )
-        matched_items = matcher.search_menu_for_inquiry(text, top_k=3)
+        matched_items = matcher.search_menu_for_inquiry(text, top_k=6)
         matched_zones = matcher.search_zones_for_inquiry(text)
 
         a_hash = stable_args_hash({"query": text})
@@ -1285,17 +1328,12 @@ class MicroCraftNodes:
 
             use_fast_det_planner = (
                 isinstance(self.planner, GeminiPlanner)
-                and (
-                    policy.route == "ORDER_SLOT_FILL"
-                    or bool(extraction.ambiguous_item_query and not extraction.items)
-                    or len(raw_text.split()) <= 6
-                )
                 and not extraction.is_repeat_order
                 and not extraction.is_edit_order
                 and len(initial_subgoals) <= 1
             )
             active_planner = self.det_planner if use_fast_det_planner else self.planner
-            plan = await active_planner.create_plan(
+            plan_kwargs = dict(
                 plan_id=plan_id,
                 raw_text=raw_text,
                 customer_phone=customer_phone,
@@ -1310,6 +1348,17 @@ class MicroCraftNodes:
                 thread_id=thread_id,
                 run_id=run_id,
             )
+            if isinstance(active_planner, GeminiPlanner):
+                try:
+                    plan = await asyncio.wait_for(
+                        active_planner.create_plan(**plan_kwargs),
+                        timeout=min(12.0, max(1.0, watchdog.remaining_sec() - 2.0)),
+                    )
+                except TimeoutError:
+                    llm_errors.append({"stage": "planner", "error_type": "timeout", "detail": "Live planner capped; used deterministic planner"})
+                    plan = await self.det_planner.create_plan(**plan_kwargs)
+            else:
+                plan = await active_planner.create_plan(**plan_kwargs)
             llm_errors.extend(getattr(self.planner, "last_llm_errors", []))
             self.last_planner_mode = (
                 "deterministic_fallback"
@@ -1494,10 +1543,18 @@ class MicroCraftNodes:
                 and not prior_draft.items
                 and not ambig_query
             ):
-                reply = render_slot_question(
+                unmatched_lbl = ", ".join(true_unmatched) if lang == "en" else "، ".join(true_unmatched)
+                q_item = render_slot_question(
                     "item",
                     lang=lang,
                     ask_count=int(prior_draft.slot_ask_counts.get("item", 0)),
+                )
+                reply = (
+                    f"Sorry, we don't offer \"{unmatched_lbl}\" — we're a home bakery/kitchen "
+                    f"(custom cakes, kunafa, maamoul, pastries & homemade dishes).\n{q_item}"
+                    if lang == "en"
+                    else f"عذراً، «{unmatched_lbl}» غير متوفر لدينا — نحن مخبز ومطبخ بيتي "
+                    f"(كيكات مناسبات، كنافة، معمول، معجنات، وطبخ بيتي).\n{q_item}"
                 )
                 draft_err_update: dict[str, Any] = {
                     "awaiting_slot": "item",
@@ -1525,7 +1582,7 @@ class MicroCraftNodes:
                     "planner_mode": self.last_planner_mode,
                     "active_phases": active_phases,
                     "extraction_result": extraction.model_dump(),
-                    "pending_clarification_state": extraction.model_dump(),
+                    "pending_clarification_state": None,
                     "order_draft": self._emit_draft_update(
                         state, prior_draft, draft_err_update
                     ),
@@ -1620,7 +1677,11 @@ class MicroCraftNodes:
 
             if extraction.customer_name and is_valid_customer_name(extraction.customer_name):
                 draft_update["customer_name"] = extraction.customer_name.strip()
-            elif not prior_draft.has_valid_customer_name() and is_valid_customer_name(state.get("customer_name")):
+            elif (
+                (turn_matched or prior_draft.items)
+                and not prior_draft.has_valid_customer_name()
+                and is_valid_customer_name(state.get("customer_name"))
+            ):
                 draft_update["customer_name"] = str(state.get("customer_name")).strip()
 
             if extraction.customer_phone:
@@ -1761,7 +1822,10 @@ class MicroCraftNodes:
                 or merged_draft.delivery_address != prior_draft.delivery_address
                 or merged_draft.requested_date_raw != prior_draft.requested_date_raw
                 or merged_draft.requested_time_raw != prior_draft.requested_time_raw
-                or merged_draft.customer_name != prior_draft.customer_name
+                or (
+                    bool(extraction.customer_name)
+                    and merged_draft.customer_name != prior_draft.customer_name
+                )
                 or merged_draft.cake_inscription != prior_draft.cake_inscription
                 or merged_draft.allergy_flag != prior_draft.allergy_flag
                 or merged_draft.injection_detected != prior_draft.injection_detected
@@ -1959,12 +2023,34 @@ class MicroCraftNodes:
 
                 if gate_decision.action in {"UNSUPPORTED_ZONE", "ASK_SLOT"}:
                     item_prices = {line.item_id: line.unit_price_jod for line in merged_lines}
+                    effective_extra = extra_ctx
+                    if (
+                        gate_decision.target_slot == "item"
+                        and not turn_matched
+                        and not prior_draft.items
+                        and not ambig_query
+                        and not any(
+                            w in norm_raw or w in low_raw
+                            for w in ("اطلب", "طلب تاني", "طلب ثاني", "طلب جديد", "order", "بدي اطلب", "عاوز اطلب")
+                        )
+                        and len(raw_text.split()) >= 2
+                    ):
+                        off_menu_note = (
+                            "Sorry, we don't carry that item — we're a home bakery/kitchen (custom cakes, kunafa, maamoul, pastries & homemade dishes)."
+                            if lang == "en"
+                            else "عذراً، هذا الصنف غير متوفر لدينا — نحن مخبز ومطبخ بيتي (كيكات مناسبات، كنافة، معمول، معجنات، وطبخ بيتي)."
+                        )
+                        effective_extra = (
+                            f"{off_menu_note}\n{effective_extra}".strip()
+                            if effective_extra
+                            else off_menu_note
+                        )
                     slot_reply = self.s2_responder.format_gate_reply(
                         decision=gate_decision,
                         draft=merged_draft,
                         zone_fee_jod=resolved_zone.fee_jod if resolved_zone else None,
                         item_prices=item_prices,
-                        extra_context=extra_ctx,
+                        extra_context=effective_extra,
                         include_ack=bool(user_gave_new_info),
                     )
                     grounded_slot = self._grounded_reply(slot_reply, gate_decision.message, plan.plan_id)

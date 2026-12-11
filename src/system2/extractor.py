@@ -644,90 +644,26 @@ class System2Extractor:
             _GeminiExtractionSchema.model_json_schema(), ensure_ascii=False
         )
 
-        # Primary: Coarena (DeepSeek V4.1 Flash 1017, text only).
-        if audio_bytes is None and self.coarena.available:
-            structured_ca = self.coarena.generate_structured(
-                prompt=prompt,
-                system_prompt=EXTRACTION_SYSTEM_PROMPT,
-                response_model=_GeminiExtractionSchema,
-                schema_hint=schema_hint,
-                max_tokens=1500,
-                temperature=STRUCTURED_TEMPERATURE,
-            )
-            self.last_llm_errors.extend(self.coarena.last_errors)
-            if structured_ca is not None:
-                dto, ca_resp = structured_ca
-                return self._dto_to_extraction_result(
-                    dto,
-                    model_name=f"coarena:{ca_resp.model}",
-                    repair_attempts=0,
+        # Primary -> Failover OpenAI-compatible providers (Coarena DeepSeek -> Cloudflare Workers AI)
+        if audio_bytes is None:
+            for provider_tag, client in (("coarena", self.coarena), ("cloudflare", self.cloudflare)):
+                if not client.available:
+                    continue
+                structured = client.generate_structured(
+                    prompt=prompt,
+                    system_prompt=EXTRACTION_SYSTEM_PROMPT,
+                    response_model=_GeminiExtractionSchema,
+                    schema_hint=schema_hint,
+                    max_tokens=1500,
+                    temperature=STRUCTURED_TEMPERATURE,
                 )
-
-            ca = self.coarena.generate(
-                prompt=f"{EXTRACTION_SYSTEM_PROMPT}\n{prompt}",
-                json_mode=True,
-                schema_hint=schema_hint,
-                max_tokens=1500,
-                temperature=STRUCTURED_TEMPERATURE,
-            )
-            self.last_llm_errors.extend(self.coarena.last_errors)
-            if ca is not None:
-                try:
-                    cleaned = extract_first_balanced_json(ca.text)
-                    dto = _GeminiExtractionSchema.model_validate_json(cleaned)
+                self.last_llm_errors.extend(client.last_errors)
+                if structured is not None:
+                    dto, resp = structured
                     return self._dto_to_extraction_result(
-                        dto, model_name=f"coarena:{ca.model}", repair_attempts=0
-                    )
-                except (ValidationError, json.JSONDecodeError) as val_err:
-                    self.last_llm_errors.append(
-                        {
-                            "model": f"coarena:{ca.model}",
-                            "error_type": type(val_err).__name__,
-                            "detail": str(val_err)[:220],
-                        }
-                    )
-
-        # Failover: Cloudflare Workers AI ordered failover chain (text only).
-        if audio_bytes is None and self.cloudflare.available:
-            structured = self.cloudflare.generate_structured(
-                prompt=prompt,
-                system_prompt=EXTRACTION_SYSTEM_PROMPT,
-                response_model=_GeminiExtractionSchema,
-                schema_hint=schema_hint,
-                max_tokens=1500,
-                temperature=STRUCTURED_TEMPERATURE,
-            )
-            self.last_llm_errors.extend(self.cloudflare.last_errors)
-            if structured is not None:
-                dto, cf_resp = structured
-                return self._dto_to_extraction_result(
-                    dto,
-                    model_name=f"cloudflare:{cf_resp.model}",
-                    repair_attempts=0,
-                )
-
-            # Secondary raw generate attempt (in case callers monkeypatched `cloudflare.generate`)
-            cf = self.cloudflare.generate(
-                prompt=f"{EXTRACTION_SYSTEM_PROMPT}\n{prompt}",
-                json_mode=True,
-                schema_hint=schema_hint,
-                max_tokens=1500,
-                temperature=STRUCTURED_TEMPERATURE,
-            )
-            if cf is not None:
-                try:
-                    cleaned = extract_first_balanced_json(cf.text)
-                    dto = _GeminiExtractionSchema.model_validate_json(cleaned)
-                    return self._dto_to_extraction_result(
-                        dto, model_name=f"cloudflare:{cf.model}", repair_attempts=0
-                    )
-                except (ValidationError, json.JSONDecodeError) as val_err:
-                    self.last_llm_errors.append(
-                        {
-                            "model": f"cloudflare:{cf.model}",
-                            "error_type": type(val_err).__name__,
-                            "detail": str(val_err)[:220],
-                        }
+                        dto,
+                        model_name=f"{provider_tag}:{resp.model}",
+                        repair_attempts=0,
                     )
 
         # Fallback: Gemini ordered model chain.

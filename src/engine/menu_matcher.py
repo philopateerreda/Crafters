@@ -357,6 +357,35 @@ class MenuMatcher:
     def search_menu_for_inquiry(self, query_text: str, top_k: int = 4) -> list[MenuCatalogItem]:
         """Return top matching catalog items for read-only customer price inquiries."""
         norm_q = normalize_arabic(query_text)
+        low_q = query_text.lower()
+
+        # Broad menu browse ("عندكم اصناف ايه", "شو عندكم", "menu") -> diverse cross-category sample
+        browse_markers = (
+            "اصناف ايه",
+            "عندكم اصناف",
+            "عندكو اصناف",
+            "شو عندكم",
+            "شو في عندكم",
+            "عندكم ايه",
+            "عندكو ايه",
+            "المنيو",
+            "القائمه",
+            "what do you have",
+            "full menu",
+            "your menu",
+            "show menu",
+        )
+        if any(m in norm_q or m in low_q for m in browse_markers) or low_q.strip() in {"menu", "catalog"}:
+            picked: list[MenuCatalogItem] = []
+            seen_cats: set[str] = set()
+            for item in self.catalog:
+                if item.category not in seen_cats:
+                    seen_cats.add(item.category)
+                    picked.append(item)
+                if len(picked) >= max(top_k, 6):
+                    break
+            return picked
+
         amb = self.is_ambiguous_item_query(query_text)
         if amb is not None:
             return amb[:top_k]

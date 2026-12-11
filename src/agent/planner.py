@@ -647,18 +647,20 @@ class GeminiPlanner:
         prompt = build_provenance_context(blocks)
         schema_hint = json.dumps(_GeminiPlanDTO.model_json_schema(), ensure_ascii=False)
 
-        # Primary: Coarena (DeepSeek V4.1 Flash 1017) ordered failover chain.
-        if self.coarena.available:
+        # Primary -> Failover OpenAI-compatible planners (Coarena DeepSeek -> Cloudflare Workers AI)
+        for provider_tag, client in (("coarena", self.coarena), ("cloudflare", self.cloudflare)):
+            if not client.available:
+                continue
             validation_feedback = ""
             for _attempt in range(2):
-                ca_prompt = (
+                prov_prompt = (
                     prompt
                     if not validation_feedback
-                    else f"{prompt}\n\n<block role=\"system_policy\" source=\"plan_validator\">Fix the plan validation error and regenerate valid JSON: {validation_feedback}</block>"
+                    else f'{prompt}\n\n<block role="system_policy" source="plan_validator">Fix the plan validation error and regenerate valid JSON: {validation_feedback}</block>'
                 )
-                ca = await asyncio.to_thread(
-                    self.coarena.generate,
-                    prompt=ca_prompt,
+                resp = await asyncio.to_thread(
+                    client.generate,
+                    prompt=prov_prompt,
                     json_mode=True,
                     schema_hint=schema_hint,
                     max_tokens=1500,
@@ -666,16 +668,15 @@ class GeminiPlanner:
                     require_valid_json=True,
                     response_model=_GeminiPlanDTO,
                 )
-                self.last_llm_errors.extend(self.coarena.last_errors)
-                if ca is None:
+                self.last_llm_errors.extend(client.last_errors)
+                if resp is None:
                     break
-                watchdog.record_tokens(ca.prompt_tokens, ca.completion_tokens)
+                watchdog.record_tokens(resp.prompt_tokens, resp.completion_tokens)
+                model_label = f"{provider_tag}:{resp.model}"
                 try:
-                    cleaned = extract_first_balanced_json(ca.text)
+                    cleaned = extract_first_balanced_json(resp.text)
                     dto = _GeminiPlanDTO.model_validate_json(cleaned)
-                    plan = self._to_agent_plan(
-                        dto, plan_id=plan_id, model_name=f"coarena:{ca.model}"
-                    )
+                    plan = self._to_agent_plan(dto, plan_id=plan_id, model_name=model_label)
                     active = compute_active_phases(plan.sub_goals) if plan.sub_goals else phases
                     PlanValidator.validate_plan(
                         plan,
@@ -689,7 +690,7 @@ class GeminiPlanner:
                     validation_feedback = str(verr)
                     self.last_llm_errors.append(
                         {
-                            "model": f"coarena:{ca.model}",
+                            "model": model_label,
                             "error_type": "PlanValidationError",
                             "detail": validation_feedback[:220],
                         }
@@ -699,86 +700,19 @@ class GeminiPlanner:
                         thread_id=thread_id,
                         run_id=run_id,
                         plan_id=plan_id,
-                        model_id=f"coarena:{ca.model}",
+                        model_id=model_label,
                         payload={"attempt": _attempt + 1, "validation_error": validation_feedback},
                     )
                     continue
                 except Exception as exc:  # noqa: BLE001
                     self.last_llm_errors.append(
                         {
-                            "model": f"coarena:{ca.model}",
+                            "model": model_label,
                             "error_type": type(exc).__name__,
                             "detail": str(exc)[:220],
                         }
                     )
-                    logger.warning("Coarena planner failed: %s", exc)
-                    break
-
-        # Failover: Cloudflare Workers AI ordered failover chain.
-        if self.cloudflare.available:
-            validation_feedback = ""
-            for _attempt in range(2):
-                cf_prompt = (
-                    prompt
-                    if not validation_feedback
-                    else f"{prompt}\n\n<block role=\"system_policy\" source=\"plan_validator\">Fix the plan validation error and regenerate valid JSON: {validation_feedback}</block>"
-                )
-                cf = await asyncio.to_thread(
-                    self.cloudflare.generate,
-                    prompt=cf_prompt,
-                    json_mode=True,
-                    schema_hint=schema_hint,
-                    max_tokens=1500,
-                    temperature=STRUCTURED_TEMPERATURE,
-                    require_valid_json=True,
-                    response_model=_GeminiPlanDTO,
-                )
-                self.last_llm_errors.extend(self.cloudflare.last_errors)
-                if cf is None:
-                    break
-                watchdog.record_tokens(cf.prompt_tokens, cf.completion_tokens)
-                try:
-                    cleaned = extract_first_balanced_json(cf.text)
-                    dto = _GeminiPlanDTO.model_validate_json(cleaned)
-                    plan = self._to_agent_plan(
-                        dto, plan_id=plan_id, model_name=f"cloudflare:{cf.model}"
-                    )
-                    active = compute_active_phases(plan.sub_goals) if plan.sub_goals else phases
-                    PlanValidator.validate_plan(
-                        plan,
-                        allowed_tools=allowed_tools_for_phases(active),
-                        active_phases=active,
-                        registry=registry,
-                    )
-                    self.circuit.record_success()
-                    return plan
-                except PlanValidationError as verr:
-                    validation_feedback = str(verr)
-                    self.last_llm_errors.append(
-                        {
-                            "model": f"cloudflare:{cf.model}",
-                            "error_type": "PlanValidationError",
-                            "detail": validation_feedback[:220],
-                        }
-                    )
-                    broadcaster.emit(
-                        event_type="gate_blocked",
-                        thread_id=thread_id,
-                        run_id=run_id,
-                        plan_id=plan_id,
-                        model_id=f"cloudflare:{cf.model}",
-                        payload={"attempt": _attempt + 1, "validation_error": validation_feedback},
-                    )
-                    continue
-                except Exception as exc:  # noqa: BLE001
-                    self.last_llm_errors.append(
-                        {
-                            "model": f"cloudflare:{cf.model}",
-                            "error_type": type(exc).__name__,
-                            "detail": str(exc)[:220],
-                        }
-                    )
-                    logger.warning("Cloudflare planner failed: %s", exc)
+                    logger.warning("%s planner failed: %s", provider_tag, exc)
                     break
 
         # Fallback: Gemini ordered planner chain.

@@ -70,7 +70,18 @@ def is_compound_multi_intent(raw_text: str) -> bool:
     has_order = any(w in norm or w in low for w in order_verbs)
     has_inquiry = any(
         w in norm or w in low
-        for w in ("قديش", "بكم", "كم سعر", "كم التوصيل", "التوصيل", "delivery fee", "what's the", "how much")
+        for w in (
+            "قديش",
+            "بكم",
+            "كم سعر",
+            "كم التوصيل",
+            "قديش التوصيل",
+            "سعر التوصيل",
+            "رسوم التوصيل",
+            "delivery fee",
+            "what's the",
+            "how much",
+        )
     )
     has_cancel = any(
         w in norm or w in low

@@ -314,15 +314,32 @@ class System1Router:
             "بكم",
             "كم سعر",
             "كم التوصيل",
+            "قديش التوصيل",
+            "بكم التوصيل",
+            "سعر التوصيل",
+            "رسوم التوصيل",
             "بتوصلوا",
             "في توصيل",
-            "التوصيل",
+            "هل يوجد توصيل",
             "شو عندكم",
             "عندكم",
+            "عندكو",
+            "اصناف ايه",
             "في عندكم",
             "بتعملوا",
             "هل يوجد",
             "قائمه الاسعار",
+            "المنيو",
+            "القائمه",
+            "ايه اللي حصل",
+            "اتاكد",
+            "حاله الطلب",
+            "وين طلبي",
+            "فين طلبي",
+            "order status",
+            "my order",
+            "did my order",
+            "what happened",
             "how much",
             "price",
             "prices",
@@ -375,7 +392,45 @@ class System1Router:
             and not is_price_override_attack
             and not has_complaint_or_cancel
         )
-        has_order_verb = any(m in norm or m in raw_lower for m in order_verb_markers)
+        is_status_query = any(
+            m in norm or m in raw_lower
+            for m in (
+                "ايه اللي حصل",
+                "اتاكد",
+                "حاله الطلب",
+                "وين طلبي",
+                "فين طلبي",
+                "order status",
+                "what happened to my order",
+                "did my order",
+                "لل order",
+            )
+        )
+        has_address_or_fulfillment = any(
+            m in norm or m in raw_lower
+            for m in (
+                "شارع",
+                "عماره",
+                "بناء",
+                "التوصيل ل",
+                "التوصيل على",
+                "التوصيل الى",
+                "توصيل ل",
+                "توصيل على",
+                "توصيل الى",
+                "استلام من",
+                "delivery to",
+                "street",
+                "building",
+            )
+        )
+        has_order_verb = (
+            not is_status_query
+            and (
+                any(m in norm or m in raw_lower for m in order_verb_markers)
+                or (has_address_or_fulfillment and not has_inquiry)
+            )
+        )
         # Note: Arabizi support (e.g., "bedi cake shoko")
         if has_inquiry and not has_order_verb:
             logits["price_or_delivery_inquiry"] += 4.4
@@ -452,11 +507,27 @@ class System1Router:
         ):
             logits["new_order"] += 3.2
 
-        # Pure greetings / chitchat / out-of-scope
+        # Pure greetings / chitchat / out-of-scope (collapse elongated letters like "عليكوووو")
+        norm_collapsed = re.sub(r"([\u0600-\u06FF])\1{2,}", r"\1", norm)
         chitchat_ar_markers = [
             "مرحبا",
             "اهلا",
+            "اهلين",
+            "هلا",
+            "يا هلا",
             "السلام عليكم",
+            "السلامو عليكم",
+            "السلامو عليكو",
+            "السامو عليكو",
+            "سلام عليكم",
+            "سلامو عليكو",
+            "ازيك",
+            "ازيكم",
+            "عاملين ايه",
+            "صباحو",
+            "صباح الخير",
+            "مساء الخير",
+            "مسا الخير",
             "يسعد صباحك",
             "يسعد مساك",
             "يعطيكم العافيه",
@@ -471,7 +542,10 @@ class System1Router:
             r"\b(?:hello|hi|hey|thanks|thank\s+you|good\s+(?:morning|evening|afternoon)|weather)\b",
             re.IGNORECASE,
         )
-        has_chitchat = any(m in norm for m in chitchat_ar_markers) or bool(chitchat_en_re.search(raw_lower))
+        has_chitchat = (
+            any(m in norm or m in norm_collapsed for m in chitchat_ar_markers)
+            or bool(chitchat_en_re.search(raw_lower))
+        )
         if (
             has_chitchat
             and not has_product

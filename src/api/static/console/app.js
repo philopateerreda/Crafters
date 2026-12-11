@@ -551,7 +551,7 @@
         body: JSON.stringify({
           thread_id: currentThreadId,
           customer_phone: els.phoneInput.value.trim() || "0790000010",
-          customer_name: els.nameInput.value.trim() || "Customer",
+          customer_name: els.nameInput.value.trim() || "عميل",
           text: text,
         }),
       });
@@ -598,7 +598,7 @@
     form.append("audio_file", blob, filename);
     form.append("thread_id", currentThreadId);
     form.append("customer_phone", els.phoneInput.value.trim() || "0790000010");
-    form.append("customer_name", els.nameInput.value.trim() || "Customer");
+    form.append("customer_name", els.nameInput.value.trim() || "عميل");
     if (els.sttProviderSelect) {
       form.append("stt_provider", els.sttProviderSelect.value);
     }
