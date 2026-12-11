@@ -37,6 +37,7 @@ from src.llm.providers import (
     STRUCTURED_TEMPERATURE,
     CloudflareWorkersAI,
     CoarenaLLM,
+    SandbaseLLM,
     extract_first_balanced_json,
 )
 from src.system2.extractor import System2Extractor
@@ -500,6 +501,7 @@ class GeminiPlanner:
         self.fallback = DeterministicPlanner(settings, menu_matcher)
         self.circuit = CircuitBreaker()
         self.artifacts = load_behavior_artifacts()
+        self.sandbase = SandbaseLLM(settings)
         self.coarena = CoarenaLLM(settings)
         self.cloudflare = CloudflareWorkersAI(settings)
         self.last_llm_errors: list[dict[str, Any]] = []
@@ -608,7 +610,12 @@ class GeminiPlanner:
 
         self.last_llm_errors = []
         if (
-            not (self.coarena.available or self.cloudflare.available or self.settings.gemini_api_key)
+            not (
+                self.sandbase.available
+                or self.coarena.available
+                or self.cloudflare.available
+                or self.settings.gemini_api_key
+            )
             or not self.circuit.allow()
         ):
             if self.settings.strict_live_ai and not self.settings.local_fallback:
@@ -647,8 +654,12 @@ class GeminiPlanner:
         prompt = build_provenance_context(blocks)
         schema_hint = json.dumps(_GeminiPlanDTO.model_json_schema(), ensure_ascii=False)
 
-        # Primary -> Failover OpenAI-compatible planners (Coarena DeepSeek -> Cloudflare Workers AI)
-        for provider_tag, client in (("coarena", self.coarena), ("cloudflare", self.cloudflare)):
+        # Primary -> Failover OpenAI-compatible planners (Sandbase -> Coarena -> Cloudflare)
+        for provider_tag, client in (
+            ("sandbase", self.sandbase),
+            ("coarena", self.coarena),
+            ("cloudflare", self.cloudflare),
+        ):
             if not client.available:
                 continue
             validation_feedback = ""

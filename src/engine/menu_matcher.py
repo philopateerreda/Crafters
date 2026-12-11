@@ -25,6 +25,7 @@ COLLOQUIAL_REPLACEMENTS: list[tuple[str, str]] = [
     ("صواني", "صينيه"),
     ("فانيليا", "فانيلا"),
     ("بسبوسه", "هريسه"),
+    ("محشي ورق عنب", "ورق دوالي"),
     ("ورق عنب", "ورق دوالي"),
     ("فطاير", "معجنات"),
     ("تورته", "كيكه"),
@@ -47,6 +48,7 @@ def normalize_arabic(text: str) -> str:
         return ""
     cleaned = text.translate(ARABIC_DIGITS).strip().lower()
     cleaned = DIACRITICS_RE.sub("", cleaned)
+    cleaned = re.sub(r"([\u0600-\u06FF])\1{2,}", r"\1", cleaned)
     cleaned = (
         cleaned.replace("أ", "ا")
         .replace("إ", "ا")
@@ -354,12 +356,41 @@ class MenuMatcher:
             return None
         return best_zone
 
-    def search_menu_for_inquiry(self, query_text: str, top_k: int = 4) -> list[MenuCatalogItem]:
-        """Return top matching catalog items for read-only customer price inquiries."""
+    @staticmethod
+    def is_full_menu_request(query_text: str) -> bool:
+        """True when the customer explicitly asks to see the complete/full menu."""
         norm_q = normalize_arabic(query_text)
         low_q = query_text.lower()
+        markers = (
+            "المنيو الكامل",
+            "المنيو كامل",
+            "منيو كامل",
+            "القائمه الكامله",
+            "القائمه كامله",
+            "قائمه كامله",
+            "كل القائمه",
+            "كل الاصناف",
+            "جميع الاصناف",
+            "كل المنيو",
+            "المنيو كله",
+            "الاصناف كلها",
+            "كل الاكلات",
+            "كل الحلويات",
+            "full menu",
+            "all items",
+            "entire menu",
+            "complete menu",
+            "whole menu",
+        )
+        return any(m in norm_q or m in low_q for m in markers)
 
-        # Broad menu browse ("عندكم اصناف ايه", "شو عندكم", "menu") -> diverse cross-category sample
+    @classmethod
+    def is_menu_browse_request(cls, query_text: str) -> bool:
+        """True when the customer asks to browse the menu generally (full or overview)."""
+        if cls.is_full_menu_request(query_text):
+            return True
+        norm_q = normalize_arabic(query_text)
+        low_q = query_text.lower()
         browse_markers = (
             "اصناف ايه",
             "عندكم اصناف",
@@ -370,21 +401,52 @@ class MenuMatcher:
             "عندكو ايه",
             "المنيو",
             "القائمه",
+            "قائمه الاسعار",
             "what do you have",
-            "full menu",
             "your menu",
             "show menu",
         )
-        if any(m in norm_q or m in low_q for m in browse_markers) or low_q.strip() in {"menu", "catalog"}:
-            picked: list[MenuCatalogItem] = []
-            seen_cats: set[str] = set()
+        return any(m in norm_q or m in low_q for m in browse_markers) or low_q.strip() in {
+            "menu",
+            "catalog",
+        }
+
+    def search_menu_for_inquiry(self, query_text: str, top_k: int = 4) -> list[MenuCatalogItem]:
+        """Return top matching catalog items for read-only customer price inquiries."""
+        norm_q = normalize_arabic(query_text)
+
+        if self.is_full_menu_request(query_text):
+            return list(self.catalog)
+
+        if self.is_menu_browse_request(query_text):
+            # Diverse cross-category overview (up to 2 signature items per category)
+            featured_ids = [
+                "CAKE-CHOC-20",
+                "CAKE-REDV-20",
+                "CHEESE-SAN-SEB",
+                "TIRA-TRAY",
+                "KUNAFA-NAEMA-TRAY",
+                "MAMOOL-DATE-KG",
+                "CINNAMON-BOX-9",
+                "COOKIES-CHOC-12",
+                "FATAYER-MIX-30",
+                "SFEEHA-MEAT-24",
+                "DAWALI-POT-KG",
+                "MANSAF-JAMEED-6",
+            ]
+            picked = [self._catalog_by_id[i] for i in featured_ids if i in self._catalog_by_id]
+            if picked:
+                return picked[: max(top_k, 12)]
+            seen_per_cat: dict[str, int] = {}
+            fallback: list[MenuCatalogItem] = []
             for item in self.catalog:
-                if item.category not in seen_cats:
-                    seen_cats.add(item.category)
-                    picked.append(item)
-                if len(picked) >= max(top_k, 6):
+                cnt = seen_per_cat.get(item.category, 0)
+                if cnt < 2:
+                    seen_per_cat[item.category] = cnt + 1
+                    fallback.append(item)
+                if len(fallback) >= max(top_k, 12):
                     break
-            return picked
+            return fallback
 
         amb = self.is_ambiguous_item_query(query_text)
         if amb is not None:

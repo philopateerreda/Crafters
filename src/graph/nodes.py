@@ -52,6 +52,7 @@ from src.agent.policy_gate import (
     AgentPlan,
     PlanPatch,
     PlanPatchOp,
+    SubGoal,
     allowed_tools_for_phases,
     compute_active_phases,
 )
@@ -92,7 +93,7 @@ from src.senses.audio_utils import detect_audio_mime_type
 from src.senses.stt import DialectSTTService
 from src.system1.policy import evaluate_routing_policy
 from src.system1.router import System1Router
-from src.system2.extractor import System2Extractor
+from src.system2.extractor import System2Extractor, is_frustration_or_insult
 from src.system2.responder import System2Responder, detect_reply_language
 
 
@@ -137,15 +138,24 @@ class MicroCraftNodes:
             scheduler=self.scheduler,
         )
         self.det_planner = DeterministicPlanner(settings, self.menu_matcher)
+        has_sandbase = (
+            settings.llm_primary_provider.lower() in {"sandbase", "auto"}
+            and bool((settings.sandbase_api_key or "").strip().strip("<>"))
+        )
         has_coarena = (
-            settings.llm_primary_provider.lower() in {"coarena", "auto"}
-            and bool((settings.coarena_api_key or "").strip())
+            settings.llm_primary_provider.lower() in {"sandbase", "coarena", "auto"}
+            and bool((settings.coarena_api_key or "").strip().strip("<>"))
         )
         has_cloudflare = (
-            settings.llm_primary_provider.lower() in {"coarena", "cloudflare", "auto"}
+            settings.llm_primary_provider.lower() in {"sandbase", "coarena", "cloudflare", "auto"}
             and bool((settings.cloudflare_account_id or "").strip() and (settings.cloudflare_api_token or "").strip())
         )
-        has_live_planner = has_coarena or has_cloudflare or bool((settings.gemini_api_key or "").strip())
+        has_live_planner = (
+            has_sandbase
+            or has_coarena
+            or has_cloudflare
+            or bool((settings.gemini_api_key or "").strip())
+        )
         self.planner: Any = (
             GeminiPlanner(settings, self.menu_matcher)
             if has_live_planner
@@ -157,8 +167,10 @@ class MicroCraftNodes:
             registry=self.tool_registry,
             broadcaster=self.broadcaster,
         )
-        if has_coarena:
-            self.last_planner_mode: str = "coarena"
+        if has_sandbase:
+            self.last_planner_mode: str = "sandbase"
+        elif has_coarena:
+            self.last_planner_mode = "coarena"
         elif has_cloudflare:
             self.last_planner_mode = "cloudflare"
         elif (settings.gemini_api_key or "").strip():
@@ -726,12 +738,29 @@ class MicroCraftNodes:
                 "thread_id": state["thread_id"],
                 "plan_id": plan_id,
                 "fact_key": f"catalog:{it.item_id}",
-                "value": {"name_ar": it.name_ar, "price_jod": it.price_jod},
+                "value": {
+                    "name_ar": it.name_ar,
+                    "name_en": it.name_en,
+                    "price_jod": it.price_jod,
+                },
                 "tool_name": "read_menu_catalog",
                 "args_hash": a_hash,
             }
             for it in matched_items
         ]
+        fact_rows.append(
+            {
+                "thread_id": state["thread_id"],
+                "plan_id": plan_id,
+                "fact_key": "catalog:meta",
+                "value": {
+                    "total_items": len(matcher.catalog),
+                    "shown_items": len(matched_items),
+                },
+                "tool_name": "read_menu_catalog",
+                "args_hash": a_hash,
+            }
+        )
         fact_rows.extend(
             {
                 "thread_id": state["thread_id"],
@@ -748,30 +777,42 @@ class MicroCraftNodes:
         audio_bytes, audio_mime = self._turn_audio(state)
         llm_errors: list[dict[str, Any]] = []
         draft_arg = active_draft if active_draft.is_active() else None
-        try:
-            reply = await asyncio.to_thread(
-                self.s2_responder.format_fast_inquiry_reply,
-                raw_question=text,
-                matched_items=matched_items,
-                matched_zones=matched_zones,
-                audio_bytes=audio_bytes,
-                audio_mime=audio_mime,
-                chat_history=state.get("chat_history"),
+        is_menu_browse = matcher.is_menu_browse_request(text) and not matched_zones
+        if is_menu_browse and matched_items:
+            lang = detect_reply_language(text, state.get("chat_history"))
+            reply = self.s2_responder.format_menu_catalog_reply(
+                matched_items,
+                lang=lang,
+                is_full_menu=matcher.is_full_menu_request(text),
+                total_catalog_count=len(matcher.catalog),
                 active_draft=draft_arg,
                 supported_zones=matcher.zones,
             )
-            llm_errors.extend(getattr(self.s2_responder, "last_llm_errors", []))
-        except Exception as exc:
-            llm_errors.append({"stage": "fast_inquiry_reply", "error": f"{type(exc).__name__}: {exc}"})
-            lang = detect_reply_language(text, state.get("chat_history"))
-            if lang == "en":
-                parts = [f"• {i.name_en}: {i.price_jod:.2f} JOD" for i in matched_items]
-                parts.extend([f"• Delivery to {z.name_en}: {z.fee_jod:.2f} JOD" for z in matched_zones])
-                reply = "\n".join(parts) if parts else "How can I help with our menu or delivery zones?"
-            else:
-                parts = [f"• {i.name_ar}: {i.price_jod:.2f} د.أ" for i in matched_items]
-                parts.extend([f"• التوصيل إلى {z.name_ar}: {z.fee_jod:.2f} د.أ" for z in matched_zones])
-                reply = "\n".join(parts) if parts else "أهلاً بك! كيف بقدر أساعدك بأسعار المنيو أو التوصيل؟"
+        else:
+            try:
+                reply = await asyncio.to_thread(
+                    self.s2_responder.format_fast_inquiry_reply,
+                    raw_question=text,
+                    matched_items=matched_items,
+                    matched_zones=matched_zones,
+                    audio_bytes=audio_bytes,
+                    audio_mime=audio_mime,
+                    chat_history=state.get("chat_history"),
+                    active_draft=draft_arg,
+                    supported_zones=matcher.zones,
+                )
+                llm_errors.extend(getattr(self.s2_responder, "last_llm_errors", []))
+            except Exception as exc:
+                llm_errors.append({"stage": "fast_inquiry_reply", "error": f"{type(exc).__name__}: {exc}"})
+                lang = detect_reply_language(text, state.get("chat_history"))
+                if lang == "en":
+                    parts = [f"• {i.name_en}: {i.price_jod:.2f} JOD" for i in matched_items]
+                    parts.extend([f"• Delivery to {z.name_en}: {z.fee_jod:.2f} JOD" for z in matched_zones])
+                    reply = "\n".join(parts) if parts else "How can I help with our menu or delivery zones?"
+                else:
+                    parts = [f"• {i.name_ar}: {i.price_jod:.2f} د.أ" for i in matched_items]
+                    parts.extend([f"• التوصيل إلى {z.name_ar}: {z.fee_jod:.2f} د.أ" for z in matched_zones])
+                    reply = "\n".join(parts) if parts else "أهلاً بك! كيف بقدر أساعدك بأسعار المنيو أو التوصيل؟"
 
         facts = self.ledger.get_facts_for_plan(plan_id)
         grounded_ok, ungrounded = verify_numeric_grounding(reply, facts)
@@ -1318,8 +1359,6 @@ class MicroCraftNodes:
             cust_profile = self.memory_store.get_profile(customer_phone)
             initial_subgoals = self.det_planner.decompose_sub_goals(raw_text, triage)
             if prior_draft.is_active() and "order" not in {sg.kind for sg in initial_subgoals}:
-                from contracts.schemas import SubGoal
-
                 initial_subgoals = [
                     SubGoal(id="sg_draft_order", kind="order", description=raw_text),
                     *[sg for sg in initial_subgoals if sg.kind != "out_of_scope"],
@@ -1364,9 +1403,13 @@ class MicroCraftNodes:
                 "deterministic_fallback"
                 if plan.model_used == "deterministic_fallback"
                 else (
-                    "coarena"
-                    if plan.model_used.startswith("coarena")
-                    else ("cloudflare" if plan.model_used.startswith("cloudflare") else "gemini")
+                    "sandbase"
+                    if plan.model_used.startswith("sandbase")
+                    else (
+                        "coarena"
+                        if plan.model_used.startswith("coarena")
+                        else ("cloudflare" if plan.model_used.startswith("cloudflare") else "gemini")
+                    )
                 )
             )
             active_phases = (
@@ -1518,6 +1561,20 @@ class MicroCraftNodes:
             ambig_candidates: list[MenuCatalogItem] = []
             if ambig_query:
                 ambig_candidates = self.menu_matcher.is_ambiguous_item_query(ambig_query) or []
+                if not ambig_candidates:
+                    # Never let an empty-candidate ambiguous_item_query cause a loop
+                    probe_matched, probe_unmatched = self.menu_matcher.match_items(
+                        [ExtractedItem(raw_name=ambig_query, quantity=1.0, quantity_explicit=False)]
+                    )
+                    if probe_matched:
+                        turn_matched.extend(probe_matched)
+                    elif (
+                        probe_unmatched
+                        and not is_frustration_or_insult(ambig_query)
+                        and len(ambig_query.split()) <= 3
+                    ):
+                        raw_unmatched.extend(probe_unmatched)
+                    ambig_query = None
 
             true_unmatched: list[str] = []
             for u in raw_unmatched:
@@ -1782,7 +1839,10 @@ class MicroCraftNodes:
                             it.quantity_explicit for it in replaced_list
                         )
 
-            if ambig_query and not turn_matched:
+            if prior_draft.ambiguous_item_query and not prior_draft.ambiguous_candidates:
+                draft_update["clear_ambiguous_item"] = True
+
+            if ambig_query and ambig_candidates and not turn_matched:
                 draft_update["ambiguous_item_query"] = ambig_query
                 draft_update["ambiguous_candidates"] = [
                     {
@@ -2024,7 +2084,23 @@ class MicroCraftNodes:
                 if gate_decision.action in {"UNSUPPORTED_ZONE", "ASK_SLOT"}:
                     item_prices = {line.item_id: line.unit_price_jod for line in merged_lines}
                     effective_extra = extra_ctx
-                    if (
+                    frustrated_empty = (
+                        is_frustration_or_insult(raw_text)
+                        and not turn_matched
+                        and not user_gave_new_info
+                    )
+                    if frustrated_empty:
+                        apology_note = (
+                            "Sorry for the confusion! Let's sort your order quickly (or reply \"full menu\" to see all items)."
+                            if lang == "en"
+                            else "آسف على اللخبطة! خلينا نرتب طلبك بشكل سريع (أو اكتب «المنيو الكامل» لعرض كل الأصناف)."
+                        )
+                        effective_extra = (
+                            f"{apology_note}\n{effective_extra}".strip()
+                            if effective_extra
+                            else apology_note
+                        )
+                    elif (
                         gate_decision.target_slot == "item"
                         and not turn_matched
                         and not prior_draft.items
@@ -2051,7 +2127,7 @@ class MicroCraftNodes:
                         zone_fee_jod=resolved_zone.fee_jod if resolved_zone else None,
                         item_prices=item_prices,
                         extra_context=effective_extra,
-                        include_ack=bool(user_gave_new_info),
+                        include_ack=bool(user_gave_new_info) and not frustrated_empty,
                     )
                     grounded_slot = self._grounded_reply(slot_reply, gate_decision.message, plan.plan_id)
                     reply, repeated_guarded = self._apply_anti_repetition_guard(

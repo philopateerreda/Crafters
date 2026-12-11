@@ -60,9 +60,18 @@ class Settings(BaseSettings):
     gemini_fallback_models: str = Field(default="gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash")
     openjev_model: str = Field(default="openjev-latest")
 
-    # Primary LLM provider: Coarena (DeepSeek V4.1 Flash 1017, OpenAI-compatible)
-    # with automatic failover to Cloudflare Workers AI -> Gemini -> deterministic fallback.
-    llm_primary_provider: str = Field(default="coarena")
+    # Primary LLM provider chain:
+    # Sandbase (DeepSeek V4.1 Flash) -> Coarena (DeepSeek V4.1 Flash 1017)
+    # -> Cloudflare Workers AI -> Gemini -> deterministic fallback.
+    llm_primary_provider: str = Field(default="sandbase")
+    sandbase_api_key: str = Field(default="")
+    sandbase_model: str = Field(default="deepseek/deepseek-v4.1-flash")
+    sandbase_fallback_models: str = Field(
+        default="deepseek/deepseek-v4.1-flash:free,deepseek/deepseek-v4.1-flash-economy"
+    )
+    sandbase_base_url: str = Field(default="https://api.sandbase.ai/v1")
+    sandbase_timeout_sec: float = Field(default=20.0, ge=1.0)
+
     coarena_api_key: str = Field(default="")
     coarena_model: str = Field(default="deepseek-v4-1-flash-1017")
     coarena_fallback_models: str = Field(default="")
@@ -153,6 +162,13 @@ class Settings(BaseSettings):
     @property
     def invoice_dir_path(self) -> Path:
         return self.resolve_path(self.invoice_output_dir)
+
+    @property
+    def sandbase_model_chain(self) -> list[str]:
+        """Ordered deduplicated list of configured Sandbase models."""
+        primary = (self.sandbase_model or "").strip()
+        extras = [m.strip() for m in self.sandbase_fallback_models.split(",") if m.strip()]
+        return list(dict.fromkeys([*([primary] if primary else []), *extras]))
 
     @property
     def coarena_model_chain(self) -> list[str]:

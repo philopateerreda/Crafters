@@ -182,10 +182,16 @@ def merge_order_draft(
             base["ambiguous_item_query"] = None
             base["ambiguous_candidates"] = []
 
-    if right.get("ambiguous_item_query"):
+    if right.get("clear_ambiguous_item"):
+        base["ambiguous_item_query"] = None
+        base["ambiguous_candidates"] = []
+    if right.get("ambiguous_item_query") and right.get("ambiguous_candidates"):
         base["ambiguous_item_query"] = right["ambiguous_item_query"]
-    if right.get("ambiguous_candidates"):
         base["ambiguous_candidates"] = list(right["ambiguous_candidates"])
+    elif right.get("ambiguous_candidates"):
+        base["ambiguous_candidates"] = list(right["ambiguous_candidates"])
+    if base.get("ambiguous_item_query") and not base.get("ambiguous_candidates"):
+        base["ambiguous_item_query"] = None
 
     if right.get("clear_awaiting_slot"):
         base["awaiting_slot"] = None

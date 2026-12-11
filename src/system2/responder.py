@@ -28,6 +28,7 @@ from src.llm.providers import (
     MIN_MAX_TOKENS,
     CloudflareWorkersAI,
     CoarenaLLM,
+    SandbaseLLM,
 )
 from src.system2.guardrails import wrap_untrusted_xml
 
@@ -110,6 +111,7 @@ class System2Responder:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.sandbase = SandbaseLLM(settings)
         self.coarena = CoarenaLLM(settings)
         self.cloudflare = CloudflareWorkersAI(settings)
         self.last_llm_errors: list[dict[str, Any]] = []
@@ -202,6 +204,118 @@ class System2Responder:
         if decision.message:
             sections.append(decision.message)
         return "\n".join(sections).strip()
+
+    def format_menu_catalog_reply(
+        self,
+        items: list[MenuCatalogItem],
+        *,
+        lang: Literal["ar", "en"],
+        is_full_menu: bool,
+        total_catalog_count: int,
+        active_draft: OrderDraft | None = None,
+        supported_zones: list[DeliveryZone] | None = None,
+    ) -> str:
+        """Render a clean, category-grouped menu deterministically (never truncated or squashed)."""
+        cat_labels = (
+            {
+                "custom_cakes": "🎂 Celebration Cakes",
+                "cakes_desserts": "🍰 Cakes & Desserts",
+                "arabic_sweets": "🍯 Arabic Sweets",
+                "pastries_baked": "🥐 Pastries & Baked Goods",
+                "savory_bakery": "🥟 Savory Bakery",
+                "savory_kitchen": "🍲 Homemade Jordanian Dishes",
+            }
+            if lang == "en"
+            else {
+                "custom_cakes": "🎂 كيكات المناسبات",
+                "cakes_desserts": "🍰 كيك وحلويات غربية",
+                "arabic_sweets": "🍯 حلويات عربية",
+                "pastries_baked": "🥐 مخبوزات وحلويات",
+                "savory_bakery": "🥟 معجنات ومقبلات",
+                "savory_kitchen": "🍲 طبخ بيتي أردني",
+            }
+        )
+        cat_order = [
+            "custom_cakes",
+            "cakes_desserts",
+            "arabic_sweets",
+            "pastries_baked",
+            "savory_bakery",
+            "savory_kitchen",
+        ]
+        grouped: dict[str, list[MenuCatalogItem]] = {}
+        for item in items:
+            grouped.setdefault(item.category, []).append(item)
+
+        header = (
+            f"Full Menu ({len(items)} items):"
+            if is_full_menu and lang == "en"
+            else (
+                f"القائمة الكاملة ({len(items)} صنف):"
+                if is_full_menu
+                else (
+                    "Highlights from our menu:"
+                    if lang == "en"
+                    else "أبرز الأصناف المتوفرة لدينا:"
+                )
+            )
+        )
+        blocks: list[str] = [header]
+        ordered_cats = [c for c in cat_order if c in grouped] + [
+            c for c in grouped if c not in cat_order
+        ]
+        for cat in ordered_cats:
+            title = cat_labels.get(cat, cat)
+            if lang == "en":
+                lines = [f"• {i.name_en} — {i.price_jod:.2f} JOD" for i in grouped[cat]]
+            else:
+                lines = [f"• {i.name_ar} — {i.price_jod:.2f} د.أ" for i in grouped[cat]]
+            blocks.append(f"\n{title}\n" + "\n".join(lines))
+
+        if not is_full_menu and total_catalog_count > len(items):
+            blocks.append(
+                f"\nReply \"full menu\" to view all {total_catalog_count} items."
+                if lang == "en"
+                else f"\nلعرض كل الأصناف ({total_catalog_count} صنف) اكتب «المنيو الكامل»."
+            )
+
+        if active_draft is not None and active_draft.is_active():
+            if active_draft.rejected_zone_query and active_draft.fulfillment_method != "pickup":
+                q = (
+                    render_unsupported_zone_message(
+                        active_draft.rejected_zone_query,
+                        supported_zones,
+                        lang=lang,
+                    )
+                    if supported_zones
+                    else render_slot_question("delivery_zone", lang=lang, draft=active_draft)
+                )
+            else:
+                missing = active_draft.missing_slots()
+                if missing:
+                    q = render_slot_question(
+                        missing[0],
+                        lang=lang,
+                        draft=active_draft,
+                        supported_zones=supported_zones,
+                    )
+                elif active_draft.awaiting_slot == "customer_confirmation":
+                    q = render_confirmation_reprompt(lang)
+                else:
+                    q = ""
+            if q:
+                blocks.append(
+                    f"\nTo continue your order: {q}"
+                    if lang == "en"
+                    else f"\nولإكمال طلبك: {q}"
+                )
+        elif not is_full_menu:
+            blocks.append(
+                "Which item would you like to order?"
+                if lang == "en"
+                else "أي صنف بتحب تطلب اليوم؟"
+            )
+        return "\n".join(blocks).strip()
 
     def format_fast_inquiry_reply(
         self,
@@ -716,9 +830,14 @@ class System2Responder:
         audio_mime: str = "audio/wav",
         chat_history: list[dict[str, str]] | None = None,
     ) -> str:
-        """Generate a grounded reply via Coarena DeepSeek -> Cloudflare -> Gemini -> fallback."""
+        """Generate a grounded reply via Sandbase -> Coarena -> Cloudflare -> Gemini -> fallback."""
         self.last_llm_errors = []
-        if not self.coarena.available and not self.cloudflare.available and not self.settings.gemini_api_key:
+        if (
+            not self.sandbase.available
+            and not self.coarena.available
+            and not self.cloudflare.available
+            and not self.settings.gemini_api_key
+        ):
             if self.settings.strict_live_ai and not self.settings.local_fallback:
                 raise RuntimeError(
                     "No LLM provider configured while STRICT_LIVE_AI=true and LOCAL_FALLBACK=false."
@@ -773,31 +892,21 @@ class System2Responder:
             f"<verified_facts>\n{facts_json}\n</verified_facts>"
         )
 
-        # Primary: Coarena (DeepSeek V4.1 Flash 1017, text-only).
-        if audio_bytes is None and self.coarena.available:
-            ca = self.coarena.generate(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                json_mode=False,
-                max_tokens=MIN_MAX_TOKENS,
-                temperature=CONVERSATIONAL_TEMPERATURE,
-            )
-            self.last_llm_errors.extend(self.coarena.last_errors)
-            if ca is not None and ca.text:
-                return ca.text
-
-        # Failover: Cloudflare Workers AI ordered failover chain (text-only).
-        if audio_bytes is None and self.cloudflare.available:
-            cf = self.cloudflare.generate(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                json_mode=False,
-                max_tokens=MIN_MAX_TOKENS,
-                temperature=CONVERSATIONAL_TEMPERATURE,
-            )
-            self.last_llm_errors.extend(self.cloudflare.last_errors)
-            if cf is not None and cf.text:
-                return cf.text
+        # Primary -> Failover OpenAI-compatible providers (Sandbase -> Coarena -> Cloudflare, text-only).
+        if audio_bytes is None:
+            for client in (self.sandbase, self.coarena, self.cloudflare):
+                if not client.available:
+                    continue
+                res = client.generate(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    json_mode=False,
+                    max_tokens=MIN_MAX_TOKENS,
+                    temperature=CONVERSATIONAL_TEMPERATURE,
+                )
+                self.last_llm_errors.extend(client.last_errors)
+                if res is not None and res.text:
+                    return res.text
 
         if not self.settings.gemini_api_key:
             if self.settings.strict_live_ai and not self.settings.local_fallback:

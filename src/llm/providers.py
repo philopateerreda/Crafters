@@ -1,4 +1,4 @@
-"""Unified LLM provider chain: Coarena DeepSeek primary, Cloudflare Workers AI failover, Gemini fallback."""
+"""Unified LLM provider chain: Sandbase DeepSeek primary -> Coarena -> Cloudflare Workers AI -> Gemini."""
 
 from __future__ import annotations
 
@@ -21,12 +21,14 @@ logger = logging.getLogger(__name__)
 
 _CUSTOM_TRANSPORT: httpx.BaseTransport | None = None
 _COARENA_TRANSPORT: httpx.BaseTransport | None = None
+_SANDBASE_TRANSPORT: httpx.BaseTransport | None = None
 TModel = TypeVar("TModel", bound=BaseModel)
 
 MIN_MAX_TOKENS = 1024
 STRUCTURED_TEMPERATURE = 0.15
 CONVERSATIONAL_TEMPERATURE = 0.35
 _AUTH_COOLDOWN_SEC = 120.0
+_BILLING_COOLDOWN_SEC = 60.0
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -60,6 +62,17 @@ def set_coarena_transport(transport: httpx.BaseTransport | None) -> None:
 
 def get_coarena_transport() -> httpx.BaseTransport | None:
     return _COARENA_TRANSPORT
+
+
+def set_sandbase_transport(transport: httpx.BaseTransport | None) -> None:
+    """Override the httpx transport for Sandbase calls (offline tests)."""
+    global _SANDBASE_TRANSPORT
+    _SANDBASE_TRANSPORT = transport
+    _AUTH_DISABLED_UNTIL.clear()
+
+
+def get_sandbase_transport() -> httpx.BaseTransport | None:
+    return _SANDBASE_TRANSPORT
 
 
 def strip_think_tags(raw_text: str) -> str:
@@ -229,8 +242,8 @@ class _OpenAICompatClient:
         until = _AUTH_DISABLED_UNTIL.get(self._auth_cache_key, 0.0)
         return time.monotonic() < until
 
-    def _trip_auth_cooldown(self) -> None:
-        _AUTH_DISABLED_UNTIL[self._auth_cache_key] = time.monotonic() + _AUTH_COOLDOWN_SEC
+    def _trip_auth_cooldown(self, duration_sec: float = _AUTH_COOLDOWN_SEC) -> None:
+        _AUTH_DISABLED_UNTIL[self._auth_cache_key] = time.monotonic() + duration_sec
 
     def _get_client(self) -> httpx.Client:
         if self._client is None:
@@ -334,22 +347,24 @@ class _OpenAICompatClient:
                     retry_payload.pop("response_format", None)
                     resp = client.post(self.endpoint, headers=headers, json=retry_payload)
 
-                if resp.status_code in {401, 403}:
+                if resp.status_code in {401, 402, 403}:
                     body_txt = redact_secrets(resp.text)[:220]
                     self.last_errors.append(
                         {
                             "model": model_id,
                             "status_code": resp.status_code,
-                            "error_type": f"http_{resp.status_code}",
+                            "error_type": "insufficient_credit" if resp.status_code == 402 else f"http_{resp.status_code}",
                             "detail": body_txt,
                         }
                     )
-                    self._trip_auth_cooldown()
+                    cooldown = _BILLING_COOLDOWN_SEC if resp.status_code == 402 else _AUTH_COOLDOWN_SEC
+                    self._trip_auth_cooldown(cooldown)
                     logger.warning(
-                        "%s auth error (HTTP %s); cooling down provider for %.0fs.",
+                        "%s %s error (HTTP %s); cooling down provider for %.0fs.",
                         self.provider_name,
+                        "billing/credit" if resp.status_code == 402 else "auth",
                         resp.status_code,
-                        _AUTH_COOLDOWN_SEC,
+                        cooldown,
                     )
                     return None
 
@@ -512,15 +527,40 @@ class _OpenAICompatClient:
             return None
 
 
+class SandbaseLLM(_OpenAICompatClient):
+    """Primary OpenAI-compatible Sandbase client (default `deepseek/deepseek-v4.1-flash`)."""
+
+    provider_name = "sandbase"
+
+    def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None) -> None:
+        super().__init__(
+            settings=settings,
+            api_key=(settings.sandbase_api_key or "").strip().strip("<>"),
+            model=settings.sandbase_model or "",
+            model_chain=settings.sandbase_model_chain,
+            base_url=settings.sandbase_base_url or "https://api.sandbase.ai/v1",
+            timeout_sec=float(settings.sandbase_timeout_sec),
+            transport=transport if transport is not None else get_sandbase_transport(),
+        )
+
+    @property
+    def available(self) -> bool:
+        return (
+            self.settings.llm_primary_provider.lower() in {"sandbase", "auto"}
+            and bool(self.api_key and self.model_chain)
+            and not self._is_auth_cooled_down()
+        )
+
+
 class CoarenaLLM(_OpenAICompatClient):
-    """Primary OpenAI-compatible Coarena client (default `deepseek-v4-1-flash-1017`)."""
+    """Failover OpenAI-compatible Coarena client (default `deepseek-v4-1-flash-1017`)."""
 
     provider_name = "coarena"
 
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None) -> None:
         super().__init__(
             settings=settings,
-            api_key=settings.coarena_api_key or "",
+            api_key=(settings.coarena_api_key or "").strip().strip("<>"),
             model=settings.coarena_model or "",
             model_chain=settings.coarena_model_chain,
             base_url=settings.coarena_base_url or "https://coarena.ai/api/v1",
@@ -531,7 +571,7 @@ class CoarenaLLM(_OpenAICompatClient):
     @property
     def available(self) -> bool:
         return (
-            self.settings.llm_primary_provider.lower() in {"coarena", "auto"}
+            self.settings.llm_primary_provider.lower() in {"sandbase", "coarena", "auto"}
             and bool(self.api_key and self.model_chain)
             and not self._is_auth_cooled_down()
         )
@@ -558,7 +598,7 @@ class CloudflareWorkersAI(_OpenAICompatClient):
     @property
     def available(self) -> bool:
         return (
-            self.settings.llm_primary_provider.lower() in {"coarena", "cloudflare", "auto"}
+            self.settings.llm_primary_provider.lower() in {"sandbase", "coarena", "cloudflare", "auto"}
             and bool(self.account_id and self.api_token and self.model_chain)
             and not self._is_auth_cooled_down()
         )

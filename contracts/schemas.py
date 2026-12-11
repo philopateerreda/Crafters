@@ -275,7 +275,11 @@ class OrderDraft(BaseModel):
     def missing_slots(self) -> list[str]:
         missing: list[str] = []
         if not self.items:
-            missing.append("item_disambiguation" if self.ambiguous_item_query else "item")
+            missing.append(
+                "item_disambiguation"
+                if (self.ambiguous_item_query and self.ambiguous_candidates)
+                else "item"
+            )
         elif not self.quantity_explicit or any(not it.quantity_explicit for it in self.items):
             missing.append("quantity")
 

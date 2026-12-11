@@ -23,6 +23,7 @@ from src.llm.providers import (
     STRUCTURED_TEMPERATURE,
     CloudflareWorkersAI,
     CoarenaLLM,
+    SandbaseLLM,
     extract_first_balanced_json,
 )
 from src.system2.guardrails import inspect_untrusted_text, wrap_untrusted_xml
@@ -150,7 +151,11 @@ ITEM_KEYWORDS: list[tuple[str, str]] = [
     ("كبه مقليه", "tray"),
     ("كبه", "tray"),
     ("ورق دوالي", "tray"),
+    ("محشي ورق عنب", "tray"),
+    ("ورق عنب", "tray"),
+    ("يلنجي", "tray"),
     ("دوالي", "tray"),
+    ("محشي", "tray"),
     ("مسخن رولات", "tray"),
     ("رولات مسخن", "tray"),
     ("مسخن طابون", "tray"),
@@ -252,14 +257,14 @@ _SHORT_NEGATIVE_RE = re.compile(
 )
 
 _ADDRESS_NUMBER_RE = re.compile(
-    r"(?:(?:شارع|عمارة|عماره|بناء|بناية|بنايه|طابق|شقة|شقه|فيلا|رقم|مبنى|دوار|حي|"
+    r"(?:(?<!\S)(?:و|ب|ال|بال|وال)?(?:شارع|عمارة|عماره|بناء|بناية|بنايه|طابق|شقة|شقه|فيلا|رقم|مبنى|دوار|حي|"
     r"street|st\.?|building|bldg\.?|floor|apt\.?|apartment|no\.?)(?:[^،,\n]{0,28}?)\d+[a-zA-Z]?)",
     re.IGNORECASE,
 )
 _ADDRESS_MARKER_RE = re.compile(
-    r"(?:شارع|عمارة|عماره|بناء|بناية|بنايه|طابق|شقة|شقه|دوار|مجمع|حي|فيلا|قرب|بجانب|مقابل|"
-    r"خلف|امام|أمام|تقاطع|مول|مسجد|مدرسة|مستشفى|شمالي|جنوبي|شرقي|غربي|"
-    r"\b(?:street|st\.?|road|rd\.?|ave|avenue|building|bldg\.?|floor|apt\.?|apartment|villa|near|behind|opposite|next\s+to|roundabout|circle|block|house|north|south)\b)",
+    r"(?:(?<!\S)(?:و|ب|ال|بال|وال)?(?:شارع|عمارة|عماره|بناء|بناية|بنايه|طابق|شقة|شقه|دوار|مجمع|حي|فيلا|"
+    r"قرب|بجانب|مقابل|خلف|امام|أمام|تقاطع|مول|مسجد|مدرسة|مدرسه|مستشفى|مستشفي|شمالي|جنوبي|شرقي|غربي)(?!\S)"
+    r"|\b(?:street|st\.?|road|rd\.?|ave|avenue|building|bldg\.?|floor|apt\.?|apartment|villa|near|behind|opposite|next\s+to|roundabout|circle|block|house|north|south)\b)",
     re.IGNORECASE,
 )
 _PHONE_RE = re.compile(r"(?:\+?962[\s\-]?7[789][\s\-]?\d{7}|\b07[789]\d{7}\b)")
@@ -274,6 +279,29 @@ _CLOCK_EN_AR_RE = re.compile(
     r"(?:الساعه\s*)?\d{1,2}(?::\d{2})?\s*(?:العصر|الصبح|صباحا|مساء|الظهر|المسا|الفجر|pm|am)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_NAME_INTRO_RE = re.compile(
+    r"(?:اسمي|الاسم|اسم\s+العميل|معك|\bmy\s+name\s+is|\bname\s*[:=]|\bthis\s+is|\bi['’]?m)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_INSCRIPTION_TRIGGER_RE = re.compile(
+    r"(?:اكتب|كتابه|كتابة|مكتوب|بدون\s+كتابه|بلا\s+كتابه|عيد\s+ميلاد|مبروك|"
+    r"\b(?:write|inscri\w*|no\s+writing|no\s+text|leave\s+blank|happy\s+birthday)\b)",
+    re.IGNORECASE,
+)
+_FRUSTRATION_OR_INSULT_RE = re.compile(
+    r"(?:(?<!\S)(?:غبي|اهبل|حمار|تافه|زفت|فاشل|مجنون|غبيه|عبط|استهبال)(?!\S)"
+    r"|راجل\s+غبي|بوت\s+غبي|انت\s+غبي|مش\s+فاهم\s+حاجه|ما\s+تفهم|"
+    r"\b(?:stupid|idiot|dumb|useless|moron|trash\s+bot)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_frustration_or_insult(text: str | None) -> bool:
+    """True when customer text expresses frustration/insult rather than a valid slot value."""
+    if not text:
+        return False
+    norm = normalize_arabic(text)
+    return bool(_FRUSTRATION_OR_INSULT_RE.search(norm) or _FRUSTRATION_OR_INSULT_RE.search(text.lower()))
 
 EXTRACTION_SYSTEM_PROMPT = """You are MicroCraft's System 2 Levantine/Egyptian Arabic & English structured slot extractor.
 STRICT SECURITY & ACCURACY RULES:
@@ -328,11 +356,12 @@ class _GeminiExtractionSchema(BaseModel):
 
 
 class System2Extractor:
-    """Extracts structured bakery order slots via Coarena DeepSeek -> Cloudflare -> Gemini -> deterministic parser."""
+    """Extracts structured bakery order slots via Sandbase -> Coarena -> Cloudflare -> Gemini -> deterministic parser."""
 
     def __init__(self, settings: Settings, menu_matcher: MenuMatcher) -> None:
         self.settings = settings
         self.menu_matcher = menu_matcher
+        self.sandbase = SandbaseLLM(settings)
         self.coarena = CoarenaLLM(settings)
         self.cloudflare = CloudflareWorkersAI(settings)
         self.last_llm_errors: list[dict[str, Any]] = []
@@ -352,7 +381,12 @@ class System2Extractor:
         guard = inspect_untrusted_text(raw_text)
         active_prior = order_draft or prior_missing_state
 
-        if self.coarena.available or self.cloudflare.available or self.settings.gemini_api_key:
+        if (
+            self.sandbase.available
+            or self.coarena.available
+            or self.cloudflare.available
+            or self.settings.gemini_api_key
+        ):
             llm_result = self._extract_with_llm(
                 raw_text=guard.sanitized_text,
                 is_repeat_hint=is_repeat_hint,
@@ -410,26 +444,69 @@ class System2Extractor:
         order_draft: dict[str, Any] | None = None,
     ) -> System2ExtractionResult:
         """Apply deterministic safety and ambiguity guardrails on top of LLM extraction."""
+        text_digits = raw_text.translate(ARABIC_DIGITS)
+        norm = normalize_arabic(text_digits)
+        low_txt = text_digits.lower()
+        awaiting_slot = (order_draft or {}).get("awaiting_slot")
+        frustrated_turn = is_frustration_or_insult(raw_text)
+
         clean_items: list[ExtractedItem] = []
         ambiguous_query = llm_result.ambiguous_item_query
         for item in llm_result.items:
+            if is_frustration_or_insult(item.raw_name):
+                continue
             if self.menu_matcher.is_ambiguous_item_query(item.raw_name) is not None:
                 if not ambiguous_query:
                     ambiguous_query = item.raw_name
                 continue
             clean_items.append(item)
 
-        if not clean_items and not ambiguous_query:
+        # Deterministic item safety net: never miss a known catalog item when the LLM returns items=[]
+        if not clean_items and not frustrated_turn:
+            det_items, _ = self._extract_items_with_self_correction(
+                text_digits, inscription=None, exclusions=[]
+            )
+            if det_items:
+                clean_items = det_items
+                ambiguous_query = None
+
+        # Validate LLM-proposed ambiguous_item_query against authoritative ambiguous categories
+        if ambiguous_query:
+            if is_frustration_or_insult(ambiguous_query) or frustrated_turn:
+                ambiguous_query = None
+            elif self.menu_matcher.is_ambiguous_item_query(ambiguous_query) is None:
+                probe = ExtractedItem(raw_name=ambiguous_query, quantity=1.0, quantity_explicit=False)
+                matched_probe, _ = self.menu_matcher.match_items([probe])
+                if matched_probe:
+                    if not clean_items:
+                        clean_items = [probe]
+                elif (
+                    not clean_items
+                    and len(ambiguous_query.split()) <= 3
+                    and "?" not in ambiguous_query
+                    and "؟" not in ambiguous_query
+                ):
+                    clean_items = [probe]
+                ambiguous_query = None
+
+        if not clean_items and not ambiguous_query and not frustrated_turn:
             ambiguous_query = self._extract_ambiguous_item_query(raw_text)
 
-        # Deterministic delivery/zone/address/name/phone/date/time/inscription safety supplement
-        text_digits = raw_text.translate(ARABIC_DIGITS)
-        norm = normalize_arabic(text_digits)
-        low_txt = text_digits.lower()
-        awaiting_slot = (order_draft or {}).get("awaiting_slot")
-
-        det_name = llm_result.customer_name or self._extract_customer_name(
-            text_digits, awaiting_slot=awaiting_slot
+        # Guard customer_name: never accept LLM hallucinations outside explicit name intros or awaiting_slot
+        det_name_rule = self._extract_customer_name(text_digits, awaiting_slot=awaiting_slot)
+        has_name_context = (awaiting_slot == "customer_name") or bool(
+            _EXPLICIT_NAME_INTRO_RE.search(text_digits)
+        )
+        llm_name_ok = (
+            bool(llm_result.customer_name)
+            and has_name_context
+            and not frustrated_turn
+            and not is_frustration_or_insult(llm_result.customer_name)
+            and len(str(llm_result.customer_name).strip().split()) <= 3
+            and is_valid_customer_name(llm_result.customer_name)
+        )
+        det_name = det_name_rule or (
+            str(llm_result.customer_name).strip() if llm_name_ok else None
         )
         zone_scan_text = self._strip_customer_name_clause(
             text_digits, det_name, awaiting_slot
@@ -438,7 +515,11 @@ class System2Extractor:
         zone_scan_low = zone_scan_text.lower()
 
         det_mode = llm_result.delivery_mode
-        det_zone = llm_result.delivery_zone_raw
+        det_zone = (
+            None
+            if is_frustration_or_insult(llm_result.delivery_zone_raw)
+            else llm_result.delivery_zone_raw
+        )
         if det_mode == "unknown":
             if any(
                 m in norm or m in low_txt
@@ -448,7 +529,7 @@ class System2Extractor:
                 det_zone = det_zone or "PICKUP"
             elif any(m in norm or m in low_txt for m in ("توصيل", "توصل", "وصلولي", "deliver")):
                 det_mode = "delivery"
-        if not det_zone and det_mode != "pickup" and zone_scan_text:
+        if not det_zone and det_mode != "pickup" and zone_scan_text and not frustrated_turn:
             for z in self.menu_matcher.zones:
                 if z.zone_id == "PICKUP":
                     continue
@@ -461,7 +542,7 @@ class System2Extractor:
                         break
                 if det_zone:
                     break
-        if not det_zone and det_mode != "pickup" and zone_scan_text:
+        if not det_zone and det_mode != "pickup" and zone_scan_text and not frustrated_turn:
             unlisted_zone = self._extract_unlisted_delivery_zone(zone_scan_text, awaiting_slot)
             if unlisted_zone:
                 det_zone = unlisted_zone
@@ -471,7 +552,12 @@ class System2Extractor:
         det_date = llm_result.requested_date_raw or self._extract_date_raw(norm, text_digits)
         det_time = llm_result.requested_time_raw or self._extract_time_raw(norm, text_digits)
         det_phone = llm_result.customer_phone or self._extract_customer_phone(text_digits)
-        det_addr = llm_result.delivery_address_notes or self._extract_delivery_address(
+
+        # Guard delivery_address_notes: never accept LLM hallucinations without address markers or awaiting_slot
+        has_addr_context = (awaiting_slot == "delivery_address") or bool(
+            _ADDRESS_MARKER_RE.search(text_digits)
+        )
+        det_addr_rule = self._extract_delivery_address(
             text_digits,
             awaiting_slot=awaiting_slot,
             matched_zone_raw=det_zone,
@@ -479,16 +565,39 @@ class System2Extractor:
             extracted_time=det_time,
             extracted_name=det_name,
         )
+        llm_addr_ok = (
+            bool(llm_result.delivery_address_notes)
+            and has_addr_context
+            and not frustrated_turn
+            and not is_frustration_or_insult(llm_result.delivery_address_notes)
+        )
+        det_addr = det_addr_rule or (
+            str(llm_result.delivery_address_notes).strip() if llm_addr_ok else None
+        )
 
-        det_insc = llm_result.cake_inscription
+        # Guard cake_inscription: require awaiting_slot or explicit inscription cue
+        det_insc_rule = self._extract_cake_inscription(text_digits, awaiting_slot)
+        has_insc_context = (awaiting_slot == "cake_inscription") or bool(
+            _EXPLICIT_INSCRIPTION_TRIGGER_RE.search(norm)
+            or _EXPLICIT_INSCRIPTION_TRIGGER_RE.search(low_txt)
+        )
+        llm_insc = (
+            llm_result.cake_inscription
+            if (
+                llm_result.cake_inscription
+                and has_insc_context
+                and not frustrated_turn
+                and not is_frustration_or_insult(llm_result.cake_inscription)
+            )
+            else None
+        )
+        det_insc = det_insc_rule or llm_insc
         if det_insc and (
             _NO_INSCRIPTION_RE.search(normalize_arabic(det_insc))
             or _NO_INSCRIPTION_RE.search(det_insc.lower())
             or _SHORT_NEGATIVE_RE.match(det_insc.strip())
         ):
             det_insc = CAKE_INSCRIPTION_NONE
-        if not det_insc:
-            det_insc = self._extract_cake_inscription(text_digits, awaiting_slot)
         if not det_insc:
             for item in clean_items:
                 if item.custom_inscription:
@@ -514,8 +623,9 @@ class System2Extractor:
                 "requested_time_raw": det_time,
                 "missing_fields": [],
                 "clarification_question_ar": None,
-                "injection_detected": guard_injection or llm_result.injection_detected,
-                "discount_request_ignored": guard_discount or llm_result.discount_request_ignored,
+                # Strictly deterministic security signals (never trust LLM hallucinations)
+                "injection_detected": guard_injection,
+                "discount_request_ignored": guard_discount,
             }
         )
 
@@ -644,9 +754,13 @@ class System2Extractor:
             _GeminiExtractionSchema.model_json_schema(), ensure_ascii=False
         )
 
-        # Primary -> Failover OpenAI-compatible providers (Coarena DeepSeek -> Cloudflare Workers AI)
+        # Primary -> Failover OpenAI-compatible providers (Sandbase -> Coarena -> Cloudflare)
         if audio_bytes is None:
-            for provider_tag, client in (("coarena", self.coarena), ("cloudflare", self.cloudflare)):
+            for provider_tag, client in (
+                ("sandbase", self.sandbase),
+                ("coarena", self.coarena),
+                ("cloudflare", self.cloudflare),
+            ):
                 if not client.available:
                     continue
                 structured = client.generate_structured(
@@ -1104,6 +1218,8 @@ class System2Extractor:
     def _extract_customer_name(
         self, raw_text: str, awaiting_slot: str | None = None
     ) -> str | None:
+        if is_frustration_or_insult(raw_text):
+            return None
         ar_m = re.search(
             r"(?:اسمي|الاسم|اسم العميل|معك)\s+([^\d،,\n]{2,40}?)(?=\s*(?:،|,|$|\d|ورقم|رقم|مش\b|مو\b|بدل\b|وليس\b|وتوصيل|توصيل|واستلام|استلام|وبكرة|بكرة|وبكرا|بكرا|وبدي|بدي|وعاوز|عاوز|والعنوان|وشارع|شارع|بدون\b|وبدون\b|بلا\b|واكتب|اكتب|كتابة|كتابه))",
             raw_text,
@@ -1159,6 +1275,8 @@ class System2Extractor:
         extracted_name: str | None = None,
     ) -> str | None:
         """Extract street/building/floor/landmark details without swallowing names or times."""
+        if is_frustration_or_insult(raw_text):
+            return None
         segments = [seg.strip() for seg in re.split(r"[،,\n]+", raw_text) if seg.strip()]
         for seg in segments:
             m_addr = _ADDRESS_MARKER_RE.search(seg)

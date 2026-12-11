@@ -217,17 +217,21 @@ class MicroCraftWorkflowEngine:
         # resets approval_card/owner_decision and corrupts the durable checkpoint.
         pre_snapshot = await graph.aget_state(config)
         if pre_snapshot.next:
-            values = dict(pre_snapshot.values or {})
-            pending = self.nodes.ledger.get_pending_approval_for_thread(thread_id)
-            if not values.get("approval_card") and pending:
-                values["approval_card"] = pending["card"]
-            out = self._format_response(thread_id, values, interrupted=True)
-            out["blocked_pending_hitl"] = True
-            out["customer_reply"] = (
-                "عندك طلب سابق بانتظار موافقة المالك. "
-                "بتحب تعدله أو تلغيه؟ استخدم لوحة الموافقة أو أرسل /reset لبدء محادثة جديدة."
-            )
-            return out
+            if "await_owner_decision" in pre_snapshot.next:
+                values = dict(pre_snapshot.values or {})
+                pending = self.nodes.ledger.get_pending_approval_for_thread(thread_id)
+                if not values.get("approval_card") and pending:
+                    values["approval_card"] = pending["card"]
+                out = self._format_response(thread_id, values, interrupted=True)
+                out["blocked_pending_hitl"] = True
+                out["customer_reply"] = (
+                    "عندك طلب سابق بانتظار موافقة المالك. "
+                    "بتحب تعدله أو تلغيه؟ استخدم لوحة الموافقة أو أرسل /reset لبدء محادثة جديدة."
+                )
+                return out
+            # Auto-heal orphaned non-HITL checkpoints (e.g. from a crashed mid-turn node)
+            # so a transient failure can never permanently lock the thread.
+            await self.purge_thread_checkpoints(thread_id)
 
         input_state: MicroCraftState = {
             "thread_id": thread_id,
@@ -301,11 +305,14 @@ class MicroCraftWorkflowEngine:
         return formatted
 
     async def clear_thread_draft(self, thread_id: str) -> None:
-        """Clear pending clarification/draft fields for `/reset` while keeping audit intact."""
+        """Clear pending clarification/draft/interrupted checkpoints for `/reset` while keeping audit intact."""
         graph = await self._ensure_started()
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = await graph.aget_state(config)
-        if snapshot and snapshot.values:
+        if snapshot and snapshot.next:
+            # Purge interrupted or crashed checkpoints so `/reset` truly unblocks the thread
+            await self.purge_thread_checkpoints(thread_id)
+        elif snapshot and snapshot.values:
             await graph.aupdate_state(
                 config,
                 {
