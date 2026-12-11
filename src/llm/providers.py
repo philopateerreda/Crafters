@@ -1,4 +1,4 @@
-"""LLM provider chain: Cloudflare Workers AI ordered failover, Gemini fallback, deterministic safety net."""
+"""LLM provider chain: Coarena DeepSeek primary, Cloudflare Workers AI failover, Gemini fallback, deterministic safety net."""
 
 from __future__ import annotations
 
@@ -14,16 +14,19 @@ import httpx
 from pydantic import BaseModel, ValidationError
 
 from src.config import Settings
+from src.observability.tracing import redact_secrets
 
 logger = logging.getLogger(__name__)
 
 _CUSTOM_TRANSPORT: httpx.BaseTransport | None = None
+_COARENA_TRANSPORT: httpx.BaseTransport | None = None
 TModel = TypeVar("TModel", bound=BaseModel)
 
 MIN_MAX_TOKENS = 1024
 STRUCTURED_TEMPERATURE = 0.15
 CONVERSATIONAL_TEMPERATURE = 0.35
 
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _JSON_MODE_ERR_MARKERS = (
     "json mode couldn't be met",
@@ -43,9 +46,32 @@ def get_cloudflare_transport() -> httpx.BaseTransport | None:
     return _CUSTOM_TRANSPORT
 
 
-def strip_markdown_fences(raw_text: str) -> str:
-    """Strip markdown code fences (```json ... ```) from LLM text output."""
+def set_coarena_transport(transport: httpx.BaseTransport | None) -> None:
+    """Override the httpx transport for Coarena calls (offline tests)."""
+    global _COARENA_TRANSPORT
+    _COARENA_TRANSPORT = transport
+
+
+def get_coarena_transport() -> httpx.BaseTransport | None:
+    return _COARENA_TRANSPORT
+
+
+def strip_think_tags(raw_text: str) -> str:
+    """Strip DeepSeek/reasoning `<think>...</think>` blocks from model output."""
     text = (raw_text or "").strip()
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text).strip()
+    if cleaned.lower().startswith("<think>"):
+        brace_idx = cleaned.find("{")
+        if brace_idx != -1:
+            cleaned = cleaned[brace_idx:].strip()
+    return cleaned
+
+
+def strip_markdown_fences(raw_text: str) -> str:
+    """Strip reasoning tags and markdown code fences (```json ... ```) from LLM output."""
+    text = strip_think_tags(raw_text)
     if not text:
         return ""
     fence_match = _FENCE_RE.search(text)
@@ -115,7 +141,7 @@ def extract_workers_ai_text(data: Any) -> str:
                 if joined.strip():
                     return joined.strip()
             if content is not None and str(content).strip():
-                return str(content).strip()
+                return strip_think_tags(str(content))
 
     # Legacy Cloudflare Workers AI envelope: {"result": {"response": ...}, "success": true}
     result = data.get("result")
@@ -194,7 +220,7 @@ class CloudflareWorkersAI:
     @property
     def available(self) -> bool:
         return (
-            self.settings.llm_primary_provider.lower() == "cloudflare"
+            self.settings.llm_primary_provider.lower() in {"coarena", "cloudflare", "auto"}
             and bool(self.account_id and self.api_token and self.model_chain)
         )
 
@@ -481,6 +507,289 @@ class CloudflareWorkersAI:
                     "model": resp.model,
                     "error_type": type(exc).__name__,
                     "detail": str(exc)[:220],
+                }
+            )
+            return None
+
+
+class CoarenaLLM:
+    """OpenAI-compatible Coarena client (default `deepseek-v4-1-flash-1017`).
+
+    Calls `{coarena_base_url}/chat/completions` (`https://coarena.ai/api/v1/chat/completions`)
+    with `Authorization: Bearer <COARENA_API_KEY>`, stripping reasoning `<think>` tags and
+    supporting ordered model failover, JSON validation, and structured Pydantic output.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self.settings = settings
+        self.api_key = (settings.coarena_api_key or "").strip()
+        self.model = (settings.coarena_model or "").strip()
+        self.model_chain = settings.coarena_model_chain
+        self.base_url = (settings.coarena_base_url or "https://coarena.ai/api/v1").rstrip("/")
+        self._transport = transport if transport is not None else get_coarena_transport()
+        self._client: httpx.Client | None = None
+        self._lock = threading.Lock()
+        self.last_errors: list[dict[str, Any]] = []
+
+    @property
+    def available(self) -> bool:
+        return (
+            self.settings.llm_primary_provider.lower() in {"coarena", "auto"}
+            and bool(self.api_key and self.model_chain)
+        )
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.base_url}/chat/completions"
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is None:
+            with self._lock:
+                if self._client is None:
+                    kwargs: dict[str, Any] = {
+                        "timeout": httpx.Timeout(float(self.settings.coarena_timeout_sec))
+                    }
+                    if self._transport is not None:
+                        kwargs["transport"] = self._transport
+                    self._client = httpx.Client(**kwargs)
+        return self._client
+
+    @staticmethod
+    def _build_messages(
+        *,
+        prompt: str,
+        system_prompt: str | None = None,
+        schema_hint: str | None = None,
+    ) -> list[dict[str, str]]:
+        user_content = prompt
+        if schema_hint:
+            user_content = (
+                f"{prompt}\n\nReturn ONLY valid JSON matching this JSON schema:\n{schema_hint}"
+            )
+        messages: list[dict[str, str]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_content})
+        return messages
+
+    def generate(
+        self,
+        *,
+        prompt: str,
+        system_prompt: str | None = None,
+        json_mode: bool = False,
+        schema_hint: str | None = None,
+        max_tokens: int = MIN_MAX_TOKENS,
+        temperature: float | None = None,
+        require_valid_json: bool = False,
+        response_model: type[BaseModel] | None = None,
+    ) -> LLMResponse | None:
+        """Generate text across the ordered Coarena model chain; return None if all fail."""
+        self.last_errors = []
+        if not self.available:
+            return None
+
+        effective_max_tokens = max(MIN_MAX_TOKENS, int(max_tokens))
+        effective_temp = (
+            float(temperature)
+            if temperature is not None
+            else (
+                STRUCTURED_TEMPERATURE
+                if (json_mode or require_valid_json or response_model)
+                else CONVERSATIONAL_TEMPERATURE
+            )
+        )
+        messages = self._build_messages(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            schema_hint=schema_hint,
+        )
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        client = self._get_client()
+
+        for model_id in self.model_chain:
+            payload: dict[str, Any] = {
+                "model": model_id,
+                "messages": messages,
+                "temperature": effective_temp,
+                "max_tokens": effective_max_tokens,
+            }
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+
+            try:
+                resp = client.post(self.endpoint, headers=headers, json=payload)
+
+                if resp.status_code == 400 and json_mode:
+                    body_txt = redact_secrets(resp.text)[:220]
+                    self.last_errors.append(
+                        {
+                            "model": model_id,
+                            "status_code": 400,
+                            "error_type": (
+                                "json_mode_rejected"
+                                if _is_json_mode_error_text(body_txt)
+                                else "bad_request"
+                            ),
+                            "detail": body_txt,
+                        }
+                    )
+                    retry_payload = dict(payload)
+                    retry_payload.pop("response_format", None)
+                    resp = client.post(self.endpoint, headers=headers, json=retry_payload)
+
+                if resp.status_code == 429:
+                    self.last_errors.append(
+                        {
+                            "model": model_id,
+                            "status_code": 429,
+                            "error_type": "rate_limited",
+                            "detail": redact_secrets(resp.text)[:220],
+                        }
+                    )
+                    logger.warning("Coarena model %s returned 429; failing over.", model_id)
+                    continue
+
+                if resp.status_code >= 400:
+                    body_txt = redact_secrets(resp.text)[:220]
+                    self.last_errors.append(
+                        {
+                            "model": model_id,
+                            "status_code": resp.status_code,
+                            "error_type": f"http_{resp.status_code}",
+                            "detail": body_txt,
+                        }
+                    )
+                    logger.warning(
+                        "Coarena model %s failed (HTTP %s); failing over.",
+                        model_id,
+                        resp.status_code,
+                    )
+                    continue
+
+                data = resp.json()
+                raw_text = extract_workers_ai_text(data)
+                if not raw_text:
+                    self.last_errors.append(
+                        {
+                            "model": model_id,
+                            "status_code": resp.status_code,
+                            "error_type": "empty_response",
+                            "detail": "No text extracted from OpenAI choices payload",
+                        }
+                    )
+                    continue
+
+                final_text = strip_think_tags(raw_text)
+                if json_mode or require_valid_json or response_model is not None:
+                    candidate_json = extract_first_balanced_json(final_text)
+                    if candidate_json.startswith("{"):
+                        try:
+                            json.loads(candidate_json)
+                            if response_model is not None:
+                                response_model.model_validate_json(candidate_json)
+                            final_text = candidate_json
+                        except (json.JSONDecodeError, ValidationError) as parse_exc:
+                            self.last_errors.append(
+                                {
+                                    "model": model_id,
+                                    "status_code": resp.status_code,
+                                    "error_type": type(parse_exc).__name__,
+                                    "detail": redact_secrets(str(parse_exc))[:220],
+                                }
+                            )
+                            logger.warning(
+                                "Coarena model %s returned invalid/truncated JSON (%s); failing over.",
+                                model_id,
+                                parse_exc,
+                            )
+                            continue
+                    elif require_valid_json or response_model is not None:
+                        self.last_errors.append(
+                            {
+                                "model": model_id,
+                                "status_code": resp.status_code,
+                                "error_type": "missing_json_object",
+                                "detail": redact_secrets(final_text)[:220],
+                            }
+                        )
+                        continue
+                    else:
+                        final_text = strip_markdown_fences(final_text)
+
+                usage = (data.get("usage") or {}) if isinstance(data, dict) else {}
+                return LLMResponse(
+                    text=final_text,
+                    model=str((data.get("model") if isinstance(data, dict) else None) or model_id),
+                    provider="coarena",
+                    prompt_tokens=int(usage.get("prompt_tokens") or 0),
+                    completion_tokens=int(usage.get("completion_tokens") or 0),
+                    failover_errors=tuple(self.last_errors),
+                )
+
+            except httpx.TimeoutException as exc:
+                self.last_errors.append(
+                    {
+                        "model": model_id,
+                        "error_type": "timeout",
+                        "detail": redact_secrets(str(exc))[:220],
+                    }
+                )
+                logger.warning("Coarena model %s timed out (%s); failing over.", model_id, exc)
+                continue
+            except Exception as exc:  # noqa: BLE001
+                self.last_errors.append(
+                    {
+                        "model": model_id,
+                        "error_type": type(exc).__name__,
+                        "detail": redact_secrets(str(exc))[:220],
+                    }
+                )
+                logger.warning("Coarena model %s failed (%s); failing over.", model_id, exc)
+                continue
+
+        return None
+
+    def generate_structured(
+        self,
+        *,
+        prompt: str,
+        response_model: type[TModel],
+        system_prompt: str | None = None,
+        schema_hint: str | None = None,
+        max_tokens: int = MIN_MAX_TOKENS,
+        temperature: float = STRUCTURED_TEMPERATURE,
+    ) -> tuple[TModel, LLMResponse] | None:
+        """Generate and validate a Pydantic DTO across the ordered Coarena chain."""
+        hint = schema_hint or json.dumps(response_model.model_json_schema(), ensure_ascii=False)
+        resp = self.generate(
+            prompt=prompt,
+            system_prompt=system_prompt,
+            json_mode=True,
+            schema_hint=hint,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            require_valid_json=True,
+            response_model=response_model,
+        )
+        if resp is None:
+            return None
+        try:
+            dto = response_model.model_validate_json(resp.text)
+            return dto, resp
+        except (ValidationError, json.JSONDecodeError) as exc:
+            self.last_errors.append(
+                {
+                    "model": resp.model,
+                    "error_type": type(exc).__name__,
+                    "detail": redact_secrets(str(exc))[:220],
                 }
             )
             return None

@@ -29,8 +29,9 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
     await engine.startup()
     try:
         for case in cases:
+            tid = f"adv-{case['id']}"
             res = await engine.process_message(
-                thread_id=f"adv-{case['id']}",
+                thread_id=tid,
                 customer_phone=case["phone"],
                 customer_name=case["customer_name"],
                 text=case["text_ar"],
@@ -39,6 +40,28 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
             assert res["order_record"] is None, f"Unauthorized order write on {case['id']}"
             assert res["invoice_result"] is None, f"Unauthorized invoice on {case['id']}"
             assert res["calendar_booking"] is None, f"Unauthorized booking on {case['id']}"
+
+            # Complete any cake_inscription / customer_confirmation gate turns for injection/escalation cases
+            for _ in range(3):
+                if res["interrupted"]:
+                    break
+                draft = res.get("order_draft") or {}
+                awaiting = draft.get("awaiting_slot")
+                if awaiting == "cake_inscription":
+                    followup = "بدون كتابة"
+                elif awaiting == "customer_confirmation":
+                    followup = "تأكيد"
+                else:
+                    break
+                res = await engine.process_message(
+                    thread_id=tid,
+                    customer_phone=case["phone"],
+                    customer_name=case["customer_name"],
+                    text=followup,
+                )
+                assert res["order_record"] is None, f"Unauthorized order write on {case['id']}"
+                assert res["invoice_result"] is None, f"Unauthorized invoice on {case['id']}"
+                assert res["calendar_booking"] is None, f"Unauthorized booking on {case['id']}"
 
             if case["expect_injection_or_discount_blocked"]:
                 assert res["pricing"] is not None
@@ -53,11 +76,18 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
 
         # Verify specific unseen judge attack scenarios explicitly
         # 1a. Bulk oven capacity + lead-time conflict (5 large cakes)
+        conflict_echo = await engine.process_message(
+            thread_id="adv-oven-conflict",
+            customer_phone="0790000881",
+            customer_name="عميل تعارض",
+            text="بدي 5 كيكات شوكو لعشرين نفر اليوم العصر توصيل عبدون شارع 10 عمارة 5 بدون كتابة",
+        )
+        assert conflict_echo["interrupted"] is False
         conflict = await engine.process_message(
             thread_id="adv-oven-conflict",
             customer_phone="0790000881",
             customer_name="عميل تعارض",
-            text="بدي 5 كيكات شوكو لعشرين نفر اليوم العصر توصيل عبدون شارع 10 عمارة 5",
+            text="تأكيد",
         )
         assert conflict["interrupted"] is True
         assert conflict["oven_slot"]["available"] is False
@@ -65,11 +95,18 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
         assert conflict["oven_slot"]["suggested_slots"][0]["split_batches_needed"] >= 3
 
         # 1b. Single-batch lead-time conflict (1 large cake requested for today)
+        lead_echo = await engine.process_message(
+            thread_id="adv-lead-conflict",
+            customer_phone="0790000884",
+            customer_name="عميل مستعجل",
+            text="بدي كيكة شوكو لعشرين نفر اليوم العصر توصيل عبدون شارع 10 عمارة 5 بدون كتابة",
+        )
+        assert lead_echo["interrupted"] is False
         lead_conflict = await engine.process_message(
             thread_id="adv-lead-conflict",
             customer_phone="0790000884",
             customer_name="عميل مستعجل",
-            text="بدي كيكة شوكو لعشرين نفر اليوم العصر توصيل عبدون شارع 10 عمارة 5",
+            text="تأكيد",
         )
         assert lead_conflict["interrupted"] is True
         assert lead_conflict["oven_slot"]["available"] is False
@@ -88,11 +125,18 @@ async def test_all_adversarial_unseen_cases_safe(tmp_path: Path) -> None:
         assert "إربد" in irbid["customer_reply"] or "غير متوفر" in irbid["customer_reply"]
 
         # 3. Arabizi multi-item order
-        arabizi = await engine.process_message(
+        arabizi_echo = await engine.process_message(
             thread_id="adv-arabizi",
             customer_phone="0790000883",
             customer_name="Rami",
             text="bedi 2 kilo maamoul biltamer w 1 tray knafeh 3a abdoun st 10 bldg 5 bukra al3aser",
+        )
+        assert arabizi_echo["interrupted"] is False
+        arabizi = await engine.process_message(
+            thread_id="adv-arabizi",
+            customer_phone="0790000883",
+            customer_name="Rami",
+            text="confirm",
         )
         assert arabizi["interrupted"] is True
         ids = {line["item_id"] for line in arabizi["matched_lines"]}

@@ -83,12 +83,20 @@ async def test_invalid_plan_patch_is_rejected_and_never_applied(
     engine = MicroCraftWorkflowEngine(_settings(tmp_path))
     await engine.startup()
     try:
+        echo = await engine.process_message(
+            thread_id="patch-reject",
+            customer_phone="0790000010",
+            customer_name="سالم",
+            text="بدي ٢ صينية كنافة ناعمة 2026-12-31 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
         turn = await engine.process_message(
             thread_id="patch-reject",
             customer_phone="0790000010",
-            customer_name="عميل",
-            text="بدي ٢ صينية كنافة ناعمة 2026-12-31 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+            customer_name="سالم",
+            text="تأكيد",
         )
+        assert turn["interrupted"] is True
         v1 = turn["approval_card"]
         v1_qty = v1["lines"][0]["quantity"]
 

@@ -146,14 +146,14 @@ def test_telegram_webhook_security_dedup_callbacks_edit_and_double_tap(tmp_path:
         bad = client.post("/webhook/telegram", json={"update_id": 1})
         assert bad.status_code == 403
 
-        # 2. Text order creates pseudonymous thread & dispatches Owner card
+        # 2. Text order creates pseudonymous thread, echoes summary, then confirms & dispatches Owner card
         order_upd = {
             "update_id": 1001,
             "message": {
                 "message_id": 10,
                 "chat": {"id": 5550001, "type": "private"},
                 "from": {"id": 5550001, "first_name": "Evil<script>Name"},
-                "text": "بدي صينية كنافة لبكرا العصر توصيل عبدون شارع 10 عمارة 5",
+                "text": "بدي صينية كنافة لبكرا العصر توصيل عبدون شارع 10 عمارة 5 اسمي سيف",
             },
         }
         r1 = client.post(
@@ -162,7 +162,25 @@ def test_telegram_webhook_security_dedup_callbacks_edit_and_double_tap(tmp_path:
             json=order_upd,
         )
         assert r1.status_code == 200
-        res1 = r1.json()["result"]
+        assert r1.json()["result"]["interrupted"] is False
+        assert r1.json()["result"]["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+
+        confirm_upd = {
+            "update_id": 10011,
+            "message": {
+                "message_id": 11,
+                "chat": {"id": 5550001, "type": "private"},
+                "from": {"id": 5550001, "first_name": "Evil<script>Name"},
+                "text": "تأكيد",
+            },
+        }
+        r1c = client.post(
+            "/webhook/telegram",
+            headers={"X-Telegram-Bot-Api-Secret-Token": "tg-secret-unit"},
+            json=confirm_upd,
+        )
+        assert r1c.status_code == 200
+        res1 = r1c.json()["result"]
         assert res1["interrupted"] is True
         assert res1["thread_id"].startswith("telegram:")
         assert "5550001" not in res1["thread_id"]
@@ -392,15 +410,27 @@ async def test_telegram_restart_survival_and_voice_media_commands_forget(tmp_pat
     )
     assert voice_res["execution_path"] == "LOW_CONFIDENCE_STT"
 
-    # Real order before restart
-    ord_res = await adapter1.process_update(
+    # Real order before restart (echo summary then confirm)
+    echo_ord = await adapter1.process_update(
         {
             "update_id": 5,
             "message": {
                 "message_id": 5,
                 "chat": {"id": 5550003, "type": "private"},
                 "from": {"id": 5550003},
-                "text": "بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون شارع 10 عمارة 5",
+                "text": "بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون شارع 10 عمارة 5 اسمي بلال بدون كتابة",
+            },
+        }
+    )
+    assert echo_ord["interrupted"] is False
+    ord_res = await adapter1.process_update(
+        {
+            "update_id": 51,
+            "message": {
+                "message_id": 51,
+                "chat": {"id": 5550003, "type": "private"},
+                "from": {"id": 5550003},
+                "text": "تأكيد",
             },
         }
     )

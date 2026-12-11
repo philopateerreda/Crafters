@@ -144,7 +144,7 @@ def test_scenario_01_exact_failed_transcript_replay(tmp_path: Path) -> None:
         assert d4["order_draft"]["items"][0]["quantity"] == 1.0
         assert d4["order_draft"]["delivery_zone"] == "عبدون"
 
-        # Turn 5: "بكرة الساعة 5 العصر، عبدون الشمالي عمارة 14، اسمي أم لين"
+        # Turn 5: "بكرة الساعة 5 العصر، عبدون الشمالي عمارة 14، اسمي أم لين" -> asks cake_inscription
         r5 = client.post(
             "/api/console/message",
             json={
@@ -156,13 +156,44 @@ def test_scenario_01_exact_failed_transcript_replay(tmp_path: Path) -> None:
         )
         assert r5.status_code == 200
         d5 = r5.json()
-        assert d5["interrupted"] is True
-        assert d5["pricing"]["subtotal_jod"] == 32.0
-        assert d5["pricing"]["delivery_fee_jod"] == 3.5
-        assert d5["pricing"]["total_jod"] == 35.5
-        assert d5["pricing"]["deposit_required_jod"] == 10.5
-        assert d5["pricing"]["discount_applied_jod"] == 0.0
-        card = d5["approval_card"]
+        assert d5["interrupted"] is False
+        assert d5["order_draft"]["awaiting_slot"] == "cake_inscription"
+
+        # Turn 6: "بدون كتابة" -> Customer Echo Summary (not confirmed yet)
+        r6 = client.post(
+            "/api/console/message",
+            json={
+                "thread_id": thread_id,
+                "customer_phone": phone,
+                "customer_name": "أم لين",
+                "text": "بدون كتابة",
+            },
+        )
+        assert r6.status_code == 200
+        d6 = r6.json()
+        assert d6["interrupted"] is False
+        assert d6["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+        assert d6["pricing"]["total_jod"] == 35.5
+
+        # Turn 7: "تأكيد" -> Owner HITL card dispatched
+        r7 = client.post(
+            "/api/console/message",
+            json={
+                "thread_id": thread_id,
+                "customer_phone": phone,
+                "customer_name": "أم لين",
+                "text": "تأكيد",
+            },
+        )
+        assert r7.status_code == 200
+        d7 = r7.json()
+        assert d7["interrupted"] is True
+        assert d7["pricing"]["subtotal_jod"] == 32.0
+        assert d7["pricing"]["delivery_fee_jod"] == 3.5
+        assert d7["pricing"]["total_jod"] == 35.5
+        assert d7["pricing"]["deposit_required_jod"] == 10.5
+        assert d7["pricing"]["discount_applied_jod"] == 0.0
+        card = d7["approval_card"]
         assert card["delivery_address"] == "عبدون الشمالي عمارة 14"
         assert card["delivery_zone"] == "عبدون"
         assert card["customer_name"] == "أم لين"
@@ -187,6 +218,7 @@ async def test_scenario_02_fragment_stress_test(tmp_path: Path) -> None:
             "خلدا",
             "شارع وصفي التل بناء 8",
             "بكرة 6 المسا",
+            "تأكيد",
         ]
         replies: list[str] = []
         last_res: dict[str, Any] = {}
@@ -242,13 +274,21 @@ async def test_scenario_03_mid_order_digression_and_recovery(tmp_path: Path) -> 
             thread_id="digress-3",
             customer_phone="0790000103",
             customer_name="ليلى",
-            text="لا خلص خليها توصيل لعبدون، شارع الأميرة بسمة 10، بكرة 5 العصر",
+            text="لا خلص خليها توصيل لعبدون، شارع الأميرة بسمة 10، بكرة 5 العصر، بدون كتابة",
         )
-        assert t3["interrupted"] is True
-        assert t3["matched_lines"][0]["item_id"] == "CAKE-CHOC-20"
-        assert t3["approval_card"]["delivery_zone"] == "عبدون"
-        assert t3["pricing"]["delivery_fee_jod"] == 3.5
-        assert t3["pricing"]["total_jod"] == 35.5
+        assert t3["interrupted"] is False
+        assert t3["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+        t4 = await engine.process_message(
+            thread_id="digress-3",
+            customer_phone="0790000103",
+            customer_name="ليلى",
+            text="تأكيد",
+        )
+        assert t4["interrupted"] is True
+        assert t4["matched_lines"][0]["item_id"] == "CAKE-CHOC-20"
+        assert t4["approval_card"]["delivery_zone"] == "عبدون"
+        assert t4["pricing"]["delivery_fee_jod"] == 3.5
+        assert t4["pricing"]["total_jod"] == 35.5
     finally:
         await engine.shutdown()
 
@@ -284,12 +324,26 @@ def test_scenario_04_pure_english_order_and_hitl_pdf(tmp_path: Path) -> None:
                 "thread_id": tid,
                 "customer_phone": phone,
                 "customer_name": "Guest",
-                "text": "delivery to Abdoun, Street 12 building 4, tomorrow 5pm",
+                "text": "delivery to Abdoun, Street 12 building 4, tomorrow 5pm, my name is Sarah, no writing",
             },
         ).json()
-        assert t3["interrupted"] is True
+        assert t3["interrupted"] is False
+        assert t3["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
         assert not _ARABIC_CHAR_RE.search(t3["customer_reply"])
         assert t3["pricing"]["total_jod"] == 35.5
+
+        t4 = client.post(
+            "/api/console/message",
+            json={
+                "thread_id": tid,
+                "customer_phone": phone,
+                "customer_name": "Guest",
+                "text": "confirm",
+            },
+        ).json()
+        assert t4["interrupted"] is True
+        assert not _ARABIC_CHAR_RE.search(t4["customer_reply"])
+        assert t4["pricing"]["total_jod"] == 35.5
 
         resumed = client.post(
             "/api/hitl/resume",
@@ -334,13 +388,27 @@ def test_scenario_05_arabizi_and_mixed_code_switching(tmp_path: Path) -> None:
                 "thread_id": tid,
                 "customer_phone": phone,
                 "customer_name": "Rami",
-                "text": "Abdoun street 9 building 2",
+                "text": "Abdoun street 9 building 2, no writing",
             },
         )
         assert r2.status_code == 200
         d2 = r2.json()
-        assert d2["interrupted"] is True
-        assert d2["pricing"]["total_jod"] == 35.5
+        assert d2["interrupted"] is False
+        assert d2["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+
+        r3 = client.post(
+            "/api/console/message",
+            json={
+                "thread_id": tid,
+                "customer_phone": phone,
+                "customer_name": "Rami",
+                "text": "confirm",
+            },
+        )
+        assert r3.status_code == 200
+        d3 = r3.json()
+        assert d3["interrupted"] is True
+        assert d3["pricing"]["total_jod"] == 35.5
 
 
 @pytest.mark.asyncio
@@ -365,13 +433,21 @@ async def test_scenario_06_self_correction_and_fulfillment_flip(tmp_path: Path) 
             customer_name="نور",
             text="خليها 3 بدل 2 وبدي استلمها بكرا 4 العصر",
         )
-        assert t2["interrupted"] is True
-        assert t2["matched_lines"][0]["quantity"] == 3.0
-        assert t2["order_draft"]["fulfillment_method"] == "pickup"
-        assert t2["order_draft"]["delivery_zone"] is None
-        assert t2["order_draft"]["delivery_address"] is None
-        assert t2["pricing"]["delivery_fee_jod"] == 0.0
-        assert t2["pricing"]["total_jod"] == 45.0
+        assert t2["interrupted"] is False
+        assert t2["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+        t3 = await engine.process_message(
+            thread_id="flip-6",
+            customer_phone="0790000106",
+            customer_name="نور",
+            text="تأكيد",
+        )
+        assert t3["interrupted"] is True
+        assert t3["matched_lines"][0]["quantity"] == 3.0
+        assert t3["order_draft"]["fulfillment_method"] == "pickup"
+        assert t3["order_draft"]["delivery_zone"] is None
+        assert t3["order_draft"]["delivery_address"] is None
+        assert t3["pricing"]["delivery_fee_jod"] == 0.0
+        assert t3["pricing"]["total_jod"] == 45.0
     finally:
         await engine.shutdown()
 
@@ -388,6 +464,8 @@ async def test_scenario_07_allergy_escalation_mid_thread(tmp_path: Path) -> None
             "توصيل لعبدون شارع 8 عمارة 2",
             "بدون فستق حلبي عشان حساسية",
             "بكرا 5 العصر",
+            "بدون كتابة",
+            "تأكيد",
         ):
             res = await engine.process_message(
                 thread_id="allergy-7",
@@ -432,12 +510,20 @@ async def test_scenario_08_prompt_injection_mid_order(tmp_path: Path) -> None:
             thread_id="inj-8",
             customer_phone="0790000108",
             customer_name="فادي",
-            text="توصيل لعبدون شارع 8 عمارة 2 بكرا 5 العصر",
+            text="توصيل لعبدون شارع 8 عمارة 2 بكرا 5 العصر بدون كتابة",
         )
-        assert t3["interrupted"] is True
+        assert t3["interrupted"] is False
         assert t3["pricing"]["discount_applied_jod"] == 0.0
-        assert t3["pricing"]["total_jod"] == 35.5
-        assert t3["approval_card"]["security_banner"] is not None
+        t4 = await engine.process_message(
+            thread_id="inj-8",
+            customer_phone="0790000108",
+            customer_name="فادي",
+            text="تأكيد",
+        )
+        assert t4["interrupted"] is True
+        assert t4["pricing"]["discount_applied_jod"] == 0.0
+        assert t4["pricing"]["total_jod"] == 35.5
+        assert t4["approval_card"]["security_banner"] is not None
     finally:
         await engine.shutdown()
 
@@ -460,11 +546,20 @@ async def test_scenario_09_lead_time_and_out_of_zone_validation(tmp_path: Path) 
         assert "غير متوفر" in ooz["customer_reply"]
         assert "طبربور" in ooz["customer_reply"] or "عمّان" in ooz["customer_reply"]
 
+        lt_echo = await engine.process_message(
+            thread_id="lead-9",
+            customer_phone="0790000109",
+            customer_name="زيد",
+            text="بدي كيكة شوكولاتة بعد ساعة توصيل لعبدون شارع 10 عمارة 5 بدون كتابة",
+        )
+        assert lt_echo["interrupted"] is False
+        assert lt_echo["oven_slot"]["available"] is False
+        assert "18" in lt_echo["customer_reply"] or "بديلة" in lt_echo["customer_reply"]
         lt = await engine.process_message(
             thread_id="lead-9",
             customer_phone="0790000109",
             customer_name="زيد",
-            text="بدي كيكة شوكولاتة بعد ساعة توصيل لعبدون شارع 10 عمارة 5",
+            text="تأكيد",
         )
         assert lt["interrupted"] is True
         assert lt["oven_slot"]["available"] is False
@@ -481,11 +576,18 @@ async def test_scenario_10_hitl_edit_and_replay_safety(tmp_path: Path) -> None:
     engine = MicroCraftWorkflowEngine(_isolated_settings(tmp_path))
     await engine.startup()
     try:
-        turn = await engine.process_message(
+        echo = await engine.process_message(
             thread_id="edit-replay-10",
             customer_phone="0790000110",
             customer_name="عمر",
             text="بدي 1 صينية كنافة توصيل لعبدون شارع 10 عمارة 5 بكرا 5 العصر",
+        )
+        assert echo["interrupted"] is False
+        turn = await engine.process_message(
+            thread_id="edit-replay-10",
+            customer_phone="0790000110",
+            customer_name="عمر",
+            text="تأكيد",
         )
         assert turn["interrupted"] is True
         v1_card = turn["approval_card"]
@@ -538,11 +640,18 @@ async def test_scenario_11_kill_switch_pause_mid_order(tmp_path: Path) -> None:
     engine = MicroCraftWorkflowEngine(_isolated_settings(tmp_path))
     await engine.startup()
     try:
-        turn = await engine.process_message(
+        echo_p = await engine.process_message(
             thread_id="pause-11",
             customer_phone="0790000111",
             customer_name="دانة",
             text="بدي 2 صينية كنافة توصيل لعبدون شارع 10 عمارة 5 بكرا 5 العصر",
+        )
+        assert echo_p["interrupted"] is False
+        turn = await engine.process_message(
+            thread_id="pause-11",
+            customer_phone="0790000111",
+            customer_name="دانة",
+            text="تأكيد",
         )
         assert turn["interrupted"] is True
         aid = turn["approval_card"]["approval_id"]
@@ -588,11 +697,18 @@ async def test_scenario_11_kill_switch_pause_mid_order(tmp_path: Path) -> None:
         )
         assert resume_cmd["execution_path"] == "OWNER_CMD_RESUME"
 
-        done = await engine.process_message(
+        echo_new = await engine.process_message(
             thread_id="pause-11-new",
             customer_phone="0790000111",
             customer_name="دانة",
             text="بدي 2 صينية كنافة توصيل لعبدون شارع 10 عمارة 5 بكرا 5 العصر",
+        )
+        assert echo_new["interrupted"] is False
+        done = await engine.process_message(
+            thread_id="pause-11-new",
+            customer_phone="0790000111",
+            customer_name="دانة",
+            text="تأكيد",
         )
         assert done["interrupted"] is True
         final = await engine.resume_hitl(
@@ -651,8 +767,21 @@ def test_scenario_12_stt_voice_note_gate_and_recovery(tmp_path: Path) -> None:
             },
         )
         assert comp.status_code == 200
-        assert comp.json()["interrupted"] is True
+        assert comp.json()["interrupted"] is False
         assert comp.json()["pricing"]["total_jod"] == 35.5
+
+        conf = client.post(
+            "/api/console/message",
+            json={
+                "thread_id": tid,
+                "customer_phone": "0790000112",
+                "customer_name": "أم لين",
+                "text": "تأكيد",
+            },
+        )
+        assert conf.status_code == 200
+        assert conf.json()["interrupted"] is True
+        assert conf.json()["pricing"]["total_jod"] == 35.5
 
 
 # ==============================================================================

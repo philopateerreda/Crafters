@@ -70,11 +70,21 @@ async def test_bare_item_is_inquiry_then_followup_completes_order(tmp_path: Path
             customer_name="Umm Lee",
             text="٢ توصيل على عبدون شارع 10 عمارة 5 بكرا ٥ العصر",
         )
-        assert order["interrupted"] is True
-        assert order["approval_card"]["card_type"] == "new_order"
-        assert len(order["matched_lines"]) == 1
-        assert order["matched_lines"][0]["quantity"] == 2.0
-        assert "مسخن" in order["matched_lines"][0]["name_ar"]
+        assert order["interrupted"] is False
+        assert order["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+        assert order["pricing"]["total_jod"] > 0
+
+        confirmed = await engine.process_message(
+            thread_id="flow-bare",
+            customer_phone="0790000010",
+            customer_name="Umm Lee",
+            text="تأكيد",
+        )
+        assert confirmed["interrupted"] is True
+        assert confirmed["approval_card"]["card_type"] == "new_order"
+        assert len(confirmed["matched_lines"]) == 1
+        assert confirmed["matched_lines"][0]["quantity"] == 2.0
+        assert "مسخن" in confirmed["matched_lines"][0]["name_ar"]
     finally:
         await engine.shutdown()
 
@@ -83,11 +93,20 @@ async def test_bare_item_is_inquiry_then_followup_completes_order(tmp_path: Path
 async def test_new_message_cannot_clobber_pending_hitl_card(tmp_path: Path) -> None:
     engine = await _engine(tmp_path)
     try:
+        echo = await engine.process_message(
+            thread_id="flow-pending",
+            customer_phone="0790000010",
+            customer_name="سالم",
+            text="بدي ٢ صينية كنافة ناعمة 2027-01-02 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
+        assert echo["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+
         first = await engine.process_message(
             thread_id="flow-pending",
             customer_phone="0790000010",
-            customer_name="عميل",
-            text="بدي ٢ صينية كنافة ناعمة 2027-01-02 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+            customer_name="سالم",
+            text="تأكيد",
         )
         assert first["interrupted"] is True
         aid = first["approval_card"]["approval_id"]

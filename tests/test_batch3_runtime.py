@@ -75,11 +75,18 @@ async def test_scheduler_tick_contends_with_live_order_without_busy(tmp_path: Pa
     engine = await _engine(tmp_path)
     try:
         scheduler = ProactiveScheduler(engine, engine.settings)
-        order_task = engine.process_message(
+        echo = await engine.process_message(
             thread_id="sched-contention",
             customer_phone="0790000010",
             customer_name="أم لين",
             text="بدي ٢ صينية كنافة ناعمة 2026-12-27 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
+        order_task = engine.process_message(
+            thread_id="sched-contention",
+            customer_phone="0790000010",
+            customer_name="أم لين",
+            text="تأكيد",
         )
         order_res, tick_res = await asyncio.gather(order_task, scheduler.run_tick())
         assert order_res["interrupted"] is True
@@ -250,11 +257,18 @@ async def test_mandatory_skeleton_dispatches_three_tools_in_parallel(tmp_path: P
     engine.nodes.tool_registry.invoke = invoke_with_barrier  # type: ignore[method-assign]
     engine.nodes.executor.enforce_mandatory_skeleton = armed_skeleton  # type: ignore[method-assign]
     try:
+        echo = await engine.process_message(
+            thread_id="skeleton-parallel",
+            customer_phone="0790000010",
+            customer_name="سالم",
+            text="بدي ٢ صينية كنافة ناعمة 2026-12-29 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
         res = await engine.process_message(
             thread_id="skeleton-parallel",
             customer_phone="0790000010",
-            customer_name="عميل",
-            text="بدي ٢ صينية كنافة ناعمة 2026-12-29 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+            customer_name="سالم",
+            text="تأكيد",
         )
         assert res["interrupted"] is True
         assert res["pricing"]["total_jod"] > 0
@@ -266,12 +280,20 @@ async def test_mandatory_skeleton_dispatches_three_tools_in_parallel(tmp_path: P
 async def test_crash_in_recompute_is_recoverable_without_duplicate_facts(tmp_path: Path) -> None:
     engine = await _engine(tmp_path)
     try:
+        echo = await engine.process_message(
+            thread_id="recompute-recovery",
+            customer_phone="0790000010",
+            customer_name="سالم",
+            text="بدي ٢ صينية كنافة ناعمة 2026-12-30 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
         turn = await engine.process_message(
             thread_id="recompute-recovery",
             customer_phone="0790000010",
-            customer_name="عميل",
-            text="بدي ٢ صينية كنافة ناعمة 2026-12-30 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+            customer_name="سالم",
+            text="تأكيد",
         )
+        assert turn["interrupted"] is True
         first_card = turn["approval_card"]
         original_batch = engine.nodes.ledger.record_facts_batch
         fired = {"done": False}

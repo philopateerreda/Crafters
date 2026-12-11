@@ -4,7 +4,28 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+CAKE_INSCRIPTION_NONE = "NONE"
+GENERIC_CUSTOMER_NAMES: frozenset[str] = frozenset(
+    {
+        "",
+        "عميل",
+        "ضيف",
+        "عميل تيليجرام",
+        "عميل واتساب",
+        "guest",
+        "customer",
+        "user",
+        "anonymous",
+    }
+)
+
+
+def is_valid_customer_name(name: str | None) -> bool:
+    """Return True iff `name` is non-empty and not a generic channel placeholder."""
+    cleaned = (name or "").strip()
+    return bool(cleaned) and cleaned.lower() not in GENERIC_CUSTOMER_NAMES
 
 System1Intent = Literal[
     "new_order",
@@ -31,12 +52,13 @@ OrderAwaitingSlot = Literal[
     "item",
     "item_disambiguation",
     "quantity",
+    "requested_datetime",
     "fulfillment_method",
     "delivery_zone",
     "delivery_address",
-    "requested_datetime",
-    "customer_contact",
-    "allergy_or_inscription",
+    "customer_name",
+    "cake_inscription",
+    "customer_confirmation",
     "ready_for_hitl",
 ]
 
@@ -128,6 +150,7 @@ class ExtractedItem(BaseModel):
 
     raw_name: str
     quantity: float = Field(default=1.0, gt=0.0)
+    quantity_explicit: bool = True
     unit: str | None = None
     servings: int | None = Field(default=None, gt=0)
     custom_inscription: str | None = None
@@ -147,6 +170,7 @@ class System2ExtractionResult(BaseModel):
     requested_time_raw: str | None = None
     customer_name: str | None = None
     customer_phone: str | None = None
+    cake_inscription: str | None = None
     is_repeat_order: bool = False
     repeat_modifications: str | None = None
     is_edit_order: bool = False
@@ -169,6 +193,8 @@ class OrderDraftItem(BaseModel):
     name_en: str
     variant: str | None = None
     quantity: float = Field(default=1.0, gt=0.0)
+    quantity_explicit: bool = True
+    is_custom_cake: bool = False
     custom_inscription: str | None = None
     servings: int | None = None
     allergy_exclusions: list[str] = Field(default_factory=list)
@@ -182,22 +208,53 @@ class OrderDraft(BaseModel):
     ambiguous_candidates: list[dict[str, Any]] = Field(default_factory=list)
     fulfillment_method: Literal["delivery", "pickup"] | None = None
     delivery_zone: str | None = None
+    zone_id: str | None = None
     delivery_zone_id: str | None = None
+    delivery_fee_jod: float = Field(default=0.0, ge=0.0)
     delivery_address: str | None = None
+    rejected_zone_query: str | None = None
     requested_datetime: str | None = None
     requested_date_raw: str | None = None
     requested_time_raw: str | None = None
     customer_name: str | None = None
     customer_phone: str | None = None
+    cake_inscription: str | None = None
     allergy_flag: bool = False
     allergy_notes: str | None = None
     allergy_triggers: list[str] = Field(default_factory=list)
     injection_detected: bool = False
     discount_request_ignored: bool = False
+    cancel_requested: bool = False
     awaiting_slot: OrderAwaitingSlot | None = None
     last_bot_reply_hash: str | None = None
     last_bot_reply: str | None = None
     quantity_explicit: bool = True
+    customer_confirmed: bool = False
+    summary_hash: str | None = None
+    last_echoed_summary_hash: str | None = None
+    asked_slots: list[str] = Field(default_factory=list)
+    slot_ask_counts: dict[str, int] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _sync_canonical_fields(self) -> OrderDraft:
+        if self.zone_id and not self.delivery_zone_id:
+            self.delivery_zone_id = self.zone_id
+        elif self.delivery_zone_id and not self.zone_id:
+            self.zone_id = self.delivery_zone_id
+        if self.cake_inscription is None:
+            for it in self.items:
+                if it.custom_inscription and str(it.custom_inscription).strip():
+                    self.cake_inscription = str(it.custom_inscription).strip()
+                    break
+        return self
+
+    def requires_cake_inscription(self) -> bool:
+        """True iff any item in the draft is a custom cake requiring an inscription decision."""
+        return any(it.is_custom_cake or it.sku.upper().startswith("CAKE-") for it in self.items)
+
+    def has_valid_customer_name(self) -> bool:
+        """True iff a non-generic customer name is stored."""
+        return is_valid_customer_name(self.customer_name)
 
     def is_active(self) -> bool:
         return bool(
@@ -205,30 +262,39 @@ class OrderDraft(BaseModel):
             or self.ambiguous_item_query
             or self.fulfillment_method
             or self.delivery_zone
+            or self.zone_id
+            or self.rejected_zone_query
             or self.delivery_address
             or self.requested_datetime
             or self.requested_date_raw
             or self.requested_time_raw
+            or self.cake_inscription
             or self.allergy_flag
         )
 
     def missing_slots(self) -> list[str]:
         missing: list[str] = []
         if not self.items:
-            missing.append("item_disambiguation" if self.ambiguous_item_query else "items")
-        elif not self.quantity_explicit:
+            missing.append("item_disambiguation" if self.ambiguous_item_query else "item")
+        elif not self.quantity_explicit or any(not it.quantity_explicit for it in self.items):
             missing.append("quantity")
+
+        if not (self.requested_datetime or self.requested_date_raw or self.requested_time_raw):
+            missing.append("requested_datetime")
 
         if self.fulfillment_method is None:
             missing.append("fulfillment_method")
         elif self.fulfillment_method == "delivery":
-            if not self.delivery_zone:
+            if not (self.delivery_zone or "").strip():
                 missing.append("delivery_zone")
             if not (self.delivery_address or "").strip():
                 missing.append("delivery_address")
 
-        if not (self.requested_datetime or self.requested_date_raw or self.requested_time_raw):
-            missing.append("requested_datetime")
+        if not self.has_valid_customer_name():
+            missing.append("customer_name")
+
+        if self.requires_cake_inscription() and not (self.cake_inscription or "").strip():
+            missing.append("cake_inscription")
 
         return missing
 

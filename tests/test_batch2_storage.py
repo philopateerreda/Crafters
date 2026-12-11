@@ -188,11 +188,18 @@ async def test_audio_bytes_cleared_and_interrupt_payload_slim(tmp_path: Path) ->
         assert state.get("audio_bytes_b64") is None
         assert state.get("stt_result", {}).get("transcript")
 
-        order = await engine.process_message(
+        echo = await engine.process_message(
             thread_id="slim-interrupt",
             customer_phone="0790000011",
             customer_name="سارة",
             text="بدي ٢ صينية كنافة ناعمة 2026-12-23 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
+        order = await engine.process_message(
+            thread_id="slim-interrupt",
+            customer_phone="0790000011",
+            customer_name="سارة",
+            text="تأكيد",
         )
         assert order["interrupted"] is True
         snap = await engine._graph.aget_state({"configurable": {"thread_id": "slim-interrupt"}})

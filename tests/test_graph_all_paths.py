@@ -65,17 +65,28 @@ async def test_path2_canonical_voice_clarification_then_approve(tmp_path: Path) 
         assert t1["clarification_needed"] is True
         assert "توصيل" in t1["customer_reply"] or "استلام" in t1["customer_reply"]
 
-        # Turn 2: Customer answers delivery zone -> Engine + HITL interrupt
+        # Turn 2: Customer answers delivery zone -> Customer echo confirmation summary
         t2 = await engine.process_message(
             thread_id="path2-voice-001",
             customer_phone="0790000010",
             customer_name="أم لين",
             text="توصيل على عبدون شارع 10 عمارة 5 لو سمحتوا",
         )
-        assert t2["interrupted"] is True
+        assert t2["interrupted"] is False
+        assert t2["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
         assert t2["pricing"]["total_jod"] == 35.5
-        assert t2["pricing"]["deposit_required_jod"] == 10.5
-        assert t2["matched_lines"][0]["custom_inscription"] == "عيد ميلاد سعيد يا لين"
+
+        # Turn 3: Customer confirms echo summary -> Engine + HITL interrupt
+        t2_confirm = await engine.process_message(
+            thread_id="path2-voice-001",
+            customer_phone="0790000010",
+            customer_name="أم لين",
+            text="تأكيد",
+        )
+        assert t2_confirm["interrupted"] is True
+        assert t2_confirm["pricing"]["total_jod"] == 35.5
+        assert t2_confirm["pricing"]["deposit_required_jod"] == 10.5
+        assert t2_confirm["matched_lines"][0]["custom_inscription"] == "عيد ميلاد سعيد يا لين"
 
         # Turn 3: Owner approves -> writes executed
         t3 = await engine.resume_hitl(
@@ -96,11 +107,18 @@ async def test_path2_hitl_edit_and_reject_branches(tmp_path: Path) -> None:
     await engine.startup()
     try:
         # Edit flow
+        echo_edit = await engine.process_message(
+            thread_id="path2-edit-001",
+            customer_phone="0790000014",
+            customer_name="دانا",
+            text="بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون شارع 10 عمارة 5، بدون كتابة",
+        )
+        assert echo_edit["interrupted"] is False
         res = await engine.process_message(
             thread_id="path2-edit-001",
             customer_phone="0790000014",
             customer_name="دانا",
-            text="بدي كيكة شوكو لعشرين نفر بكرا العصر توصيل عبدون شارع 10 عمارة 5",
+            text="تأكيد",
         )
         assert res["interrupted"] is True
         res_edit = await engine.resume_hitl(
@@ -117,11 +135,18 @@ async def test_path2_hitl_edit_and_reject_branches(tmp_path: Path) -> None:
         assert res_edit["order_record"]["status"] == "confirmed"
 
         # Reject flow -> ZERO writes
-        res2 = await engine.process_message(
+        echo_rej = await engine.process_message(
             thread_id="path2-reject-001",
             customer_phone="0790000015",
             customer_name="طارق",
             text="بدي صينية كنافة بكرا العصر توصيل طبربور شارع 10 عمارة 5",
+        )
+        assert echo_rej["interrupted"] is False
+        res2 = await engine.process_message(
+            thread_id="path2-reject-001",
+            customer_phone="0790000015",
+            customer_name="طارق",
+            text="تأكيد",
         )
         assert res2["interrupted"] is True
         res_rej = await engine.resume_hitl(
@@ -142,24 +167,38 @@ async def test_path2_self_correction_and_repeat_allergy(tmp_path: Path) -> None:
     await engine.startup()
     try:
         # Self-correction
-        sc = await engine.process_message(
+        sc_echo = await engine.process_message(
             thread_id="self-corr-001",
             customer_phone="0790000012",
             customer_name="رنا",
             text="بدي 3 صواني كنافة... لا خليهم 2، وزيدلي كيلو معمول بالتمر لبكرا العصر توصيل طبربور شارع 10 عمارة 5",
         )
+        assert sc_echo["interrupted"] is False
+        assert sc_echo["extraction_result"]["self_correction_resolved"] is True
+        sc = await engine.process_message(
+            thread_id="self-corr-001",
+            customer_phone="0790000012",
+            customer_name="رنا",
+            text="تأكيد",
+        )
         assert sc["interrupted"] is True
-        assert sc["extraction_result"]["self_correction_resolved"] is True
         qtys = {line["item_id"]: line["quantity"] for line in sc["matched_lines"]}
         assert qtys["KUNAFA-KHISHNA-TRAY"] == 2.0
         assert qtys["MAMOOL-DATE-KG"] == 1.0
 
         # Repeat-with-edit triggering allergy banner (seeded customer 0790000001)
-        rep = await engine.process_message(
+        rep_echo = await engine.process_message(
             thread_id="repeat-allergy-001",
             customer_phone="0790000001",
             customer_name="أم عمر",
             text="زي طلبية الأسبوع الماضي بس بدون جوز",
+        )
+        assert rep_echo["interrupted"] is False
+        rep = await engine.process_message(
+            thread_id="repeat-allergy-001",
+            customer_phone="0790000001",
+            customer_name="أم عمر",
+            text="تأكيد",
         )
         assert rep["interrupted"] is True
         assert rep["approval_card"]["card_type"] == "allergy_review"

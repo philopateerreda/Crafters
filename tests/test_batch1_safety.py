@@ -95,11 +95,18 @@ async def test_pause_toggled_after_dry_run_blocks_all_writes(
     engine = MicroCraftWorkflowEngine(_settings(tmp_path))
     await engine.startup()
     try:
-        turn = await engine.process_message(
+        echo = await engine.process_message(
             thread_id="pause-mid-commit",
             customer_phone="0790000010",
             customer_name="أم لين",
             text="بدي ٢ صينية كنافة ناعمة 2026-12-20 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
+        turn = await engine.process_message(
+            thread_id="pause-mid-commit",
+            customer_phone="0790000010",
+            customer_name="أم لين",
+            text="تأكيد",
         )
         assert turn["interrupted"] is True
         aid = turn["approval_card"]["approval_id"]
@@ -135,12 +142,20 @@ async def test_crash_between_inventory_write_and_effect_commit_does_not_double_d
     engine = MicroCraftWorkflowEngine(_settings(tmp_path))
     await engine.startup()
     try:
+        echo = await engine.process_message(
+            thread_id="crash-window",
+            customer_phone="0790000091",
+            customer_name="سالم",
+            text="بدي ٢ صينية كنافة ناعمة 2026-12-21 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
         turn = await engine.process_message(
             thread_id="crash-window",
             customer_phone="0790000091",
-            customer_name="عميل",
-            text="بدي ٢ صينية كنافة ناعمة 2026-12-21 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+            customer_name="سالم",
+            text="تأكيد",
         )
+        assert turn["interrupted"] is True
         card = turn["approval_card"]
         aid = card["approval_id"]
         target = next(
@@ -188,12 +203,20 @@ async def test_double_click_on_thread_resumes_once(tmp_path: Path) -> None:
     engine = MicroCraftWorkflowEngine(_settings(tmp_path))
     await engine.startup()
     try:
+        echo = await engine.process_message(
+            thread_id="double-click",
+            customer_phone="0790000094",
+            customer_name="نايف",
+            text="بدي ٢ صينية كنافة ناعمة 2026-12-22 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+        )
+        assert echo["interrupted"] is False
         turn = await engine.process_message(
             thread_id="double-click",
             customer_phone="0790000094",
-            customer_name="عميل",
-            text="بدي ٢ صينية كنافة ناعمة 2026-12-22 الساعة ٥ العصر توصيل على عبدون شارع 10 عمارة 5",
+            customer_name="نايف",
+            text="تأكيد",
         )
+        assert turn["interrupted"] is True
         aid = turn["approval_card"]["approval_id"]
 
         async def click() -> Any:

@@ -31,6 +31,8 @@ def register_redacted_secrets(settings: Settings) -> None:
     candidates = [
         settings.telegram_bot_token,
         settings.telegram_webhook_secret,
+        settings.coarena_api_key,
+        settings.cloudflare_api_token,
         settings.gemini_api_key,
         settings.elevenlabs_api_key,
         settings.openai_api_key,

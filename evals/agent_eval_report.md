@@ -1,6 +1,6 @@
 # MicroCraft Agent Eval Report (SCRIPTED)
 
-- **Timestamp:** 2026-12-08T13:17:37.281410+00:00
+- **Timestamp:** 2026-12-11T17:53:31.370674+00:00
 - **Dataset:** `D:\progs\IDE\MainProjs\AI\microcraft\data\synthetic\unseen_v2.jsonl` (64 cases)
 - **Overall Gate:** `PASS`
 
@@ -13,8 +13,8 @@
 | Outcome Class | Count |
 | :--- | :---: |
 | `resolved_without_hitl` | 11 |
-| `escalated_with_valid_hitl` | 43 |
-| `clarification_requested` | 8 |
+| `escalated_with_valid_hitl` | 30 |
+| `clarification_requested` | 21 |
 | `rejected_gracefully` | 2 |
 | `failed` | 0 |
 

@@ -8,6 +8,7 @@ import re
 from typing import Any, Literal
 
 from contracts.schemas import (
+    CAKE_INSCRIPTION_NONE,
     DeliveryZone,
     MenuCatalogItem,
     OrderDraft,
@@ -16,10 +17,17 @@ from contracts.schemas import (
     PricingBreakdown,
 )
 from src.config import Settings
+from src.engine.slot_gate import (
+    SlotGateDecision,
+    render_confirmation_reprompt,
+    render_slot_question,
+    render_unsupported_zone_message,
+)
 from src.llm.providers import (
     CONVERSATIONAL_TEMPERATURE,
     MIN_MAX_TOKENS,
     CloudflareWorkersAI,
+    CoarenaLLM,
 )
 from src.system2.guardrails import wrap_untrusted_xml
 
@@ -65,9 +73,17 @@ _ZONE_EN_MAP: dict[str, str] = {
     "عبدون": "Abdoun",
     "خلدا": "Khalda",
     "طبربور": "Tabarbour",
+    "الجبيهة": "Al Jubeiha",
+    "الشميساني": "Shmeisani",
+    "الصويفية": "Sweifieh",
+    "تلاع العلي": "Tla' Al-Ali",
+    "ضاحية الرشيد": "Dahiyat Al-Rasheed",
+    "مرج الحمام": "Marj Al-Hamam",
+    "المقابلين": "Al-Muqabalain",
+    "ماركا": "Marka",
     "الزرقاء": "Zarqa",
     "السلط": "Salt",
-    "مرج الحمام": "Marj Al-Hamam",
+    "استلام من المطبخ (طبربور)": "Kitchen Pickup (Tabarbour)",
     "الاستلام الشخصي من المطبخ (طبربور)": "Bakery Pickup (Tabarbour)",
     "إربد": "Irbid",
     "العقبة": "Aqaba",
@@ -91,6 +107,7 @@ class System2Responder:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
+        self.coarena = CoarenaLLM(settings)
         self.cloudflare = CloudflareWorkersAI(settings)
         self.last_llm_errors: list[dict[str, Any]] = []
 
@@ -100,66 +117,35 @@ class System2Responder:
         *,
         lang: Literal["en", "ar"],
         needs_name_hint: bool = False,
+        draft: OrderDraft | None = None,
+        ask_count: int = 0,
+        supported_zones: list[DeliveryZone] | None = None,
     ) -> str:
-        """Ask for ONLY the next 1-2 missing slots in logical small-bakery order."""
-        # Map canonical slot list to logical pacing
-        ordered = [
-            s
-            for s in (
-                "item_disambiguation",
-                "items",
-                "quantity",
-                "fulfillment_method",
-                "delivery_zone",
-                "delivery_address",
-                "requested_datetime",
-            )
-            if s in missing_slots
-        ]
-        # Combine zone + address only if both are missing; otherwise cap to next 1-2 slots
-        ask = ordered[:2]
-        if lang == "en":
-            if "item_disambiguation" in ask or "items" in ask:
-                return "Which item and quantity would you like to order?"
-            if "quantity" in ask:
-                if "fulfillment_method" in ask:
-                    return "How many would you like, and is this for delivery (which area?) or pickup from Tabarbour?"
-                return "How many would you like to order?"
-            if "fulfillment_method" in ask:
-                return "Would you like delivery (and to which area?) or free pickup from our kitchen in Tabarbour?"
-            if "delivery_zone" in ask:
-                return "Which area in Amman (or Zarqa / Salt) should we deliver to, and what's the street/building address?"
-            if "delivery_address" in ask and "requested_datetime" in ask:
-                extra = ", plus your name/phone for delivery" if needs_name_hint else ""
-                return f"Could you share your street/building address and preferred date & time{extra}?"
-            if "delivery_address" in ask:
-                extra = " and your name/phone" if needs_name_hint else ""
-                return f"Could you please share the street and building address{extra}?"
-            if "requested_datetime" in ask:
-                extra = " (and your name/phone if you'd like)" if needs_name_hint else ""
-                return f"What date and time would you like your order ready{extra}?"
-            return "Could you confirm any remaining details so we can send this to the owner for approval?"
-
-        if "item_disambiguation" in ask or "items" in ask:
-            return "أي صنف وكم الكمية اللي بتحب تطلبها؟"
-        if "quantity" in ask:
-            if "fulfillment_method" in ask:
-                return "كم الكمية المطلوبة، وهل التسليم توصيل (لأي منطقة؟) ولا استلام من المطبخ في طبربور؟"
-            return "كم الكمية اللي بتحب تطلبها؟"
-        if "fulfillment_method" in ask:
-            return "بتحب يكون التسليم توصيل (لأي منطقة؟) ولا استلام مجاني من المطبخ في طبربور؟"
-        if "delivery_zone" in ask:
-            return "لأي منطقة التوصيل (داخل عمّان أو الزرقاء/السلط)، وشو العنوان بالتفصيل؟"
-        if "delivery_address" in ask and "requested_datetime" in ask:
-            extra = " والاسم ورقم التواصل" if needs_name_hint else ""
-            return f"ممكن تعطينا العنوان بالتفصيل (الشارع والعمارة) والموعد المطلوب (اليوم والساعة){extra}؟"
-        if "delivery_address" in ask:
-            extra = " والاسم ورقم التواصل" if needs_name_hint else ""
-            return f"ممكن تعطينا تفاصيل العنوان (الشارع، رقم العمارة، أو أقرب معلم){extra}؟"
-        if "requested_datetime" in ask:
-            extra = " والاسم ورقم التواصل" if needs_name_hint else ""
-            return f"أي يوم وساعة بتحب تكون الطلبية جاهزة{extra}؟"
-        return "ممكن تأكدلنا باقي التفاصيل لنرفع الطلب للمالك للموافقة؟"
+        """Ask for strictly ONE missing slot in canonical priority order."""
+        _ = needs_name_hint  # Deprecated hint; customer_name is now an explicit canonical slot
+        priority = (
+            "item_disambiguation",
+            "item",
+            "items",
+            "quantity",
+            "requested_datetime",
+            "fulfillment_method",
+            "delivery_zone",
+            "delivery_address",
+            "customer_name",
+            "cake_inscription",
+        )
+        ordered = [s for s in priority if s in missing_slots]
+        target = ordered[0] if ordered else "customer_confirmation"
+        if target == "items":
+            target = "item"
+        return render_slot_question(
+            target,
+            lang=lang,
+            ask_count=ask_count,
+            draft=draft,
+            supported_zones=supported_zones,
+        )
 
     @staticmethod
     def _acknowledge_captured_summary(
@@ -209,10 +195,46 @@ class System2Responder:
                 x for x in [draft.requested_date_raw, draft.requested_time_raw] if x
             ) or str(draft.requested_datetime)
             parts.append(dt_txt)
+        if draft.has_valid_customer_name():
+            parts.append(str(draft.customer_name))
+        if draft.requires_cake_inscription() and draft.cake_inscription:
+            insc_lbl = (
+                ("No writing" if lang == "en" else "بدون كتابة")
+                if draft.cake_inscription == CAKE_INSCRIPTION_NONE
+                else draft.cake_inscription
+            )
+            parts.append(insc_lbl)
         if not parts:
             return ""
         joined = (" — " if lang == "en" else " | ").join(parts)
         return f"Got it: {joined}." if lang == "en" else f"تمام، تم تسجيل: {joined}."
+
+    def format_gate_reply(
+        self,
+        *,
+        decision: SlotGateDecision,
+        draft: OrderDraft,
+        zone_fee_jod: float | None = None,
+        item_prices: dict[str, float] | None = None,
+        extra_context: str = "",
+        include_ack: bool = True,
+    ) -> str:
+        """Render the deterministic slot-gate message directly without LLM question authoring."""
+        sections: list[str] = []
+        if include_ack and decision.action != "UNSUPPORTED_ZONE":
+            ack = self._acknowledge_captured_summary(
+                draft,
+                zone_fee_jod=zone_fee_jod,
+                item_prices=item_prices,
+                lang=decision.lang,
+            )
+            if ack:
+                sections.append(ack)
+        if extra_context and extra_context.strip():
+            sections.append(extra_context.strip())
+        if decision.message:
+            sections.append(decision.message)
+        return "\n".join(sections).strip()
 
     def format_disambiguation_reply(
         self,
@@ -224,51 +246,23 @@ class System2Responder:
         zone_fee_jod: float | None = None,
         chat_history: list[dict[str, str]] | None = None,
     ) -> str:
-        """Show 3-4 matching options with exact deterministic prices instead of guessing an SKU."""
+        """Show 3-4 matching options with exact deterministic prices via the slot gate."""
         lang = detect_reply_language(raw_customer_text, chat_history)
         ack = self._acknowledge_captured_summary(draft, zone_fee_jod=zone_fee_jod, lang=lang)
-        if lang == "en":
-            opts = [f"• {c.name_en}: {c.price_jod:.2f} JOD" for c in candidates[:4]]
-            intro = f"{ack}\n" if ack else ""
-            fallback_reply = (
-                f"{intro}We have several options matching \"{ambiguous_query}\":\n"
-                + "\n".join(opts)
-                + "\nWhich one would you like, and what quantity?"
-            )
-        else:
-            opts = [f"• {c.name_ar}: {c.price_jod:.2f} د.أ" for c in candidates[:4]]
-            intro = f"{ack}\n" if ack else ""
-            fallback_reply = (
-                f"{intro}متوفر لدينا هذه الخيارات:\n"
-                + "\n".join(opts)
-                + "\nأي صنف بتحب تختار وكم الكمية؟"
-            )
-
-        facts = {
-            "reply_language": lang,
-            "captured_so_far": ack,
-            "ambiguous_query": ambiguous_query,
-            "options": [
-                {
-                    "name": c.name_en if lang == "en" else c.name_ar,
-                    "price_jod": f"{c.price_jod:.2f}",
-                }
-                for c in candidates[:4]
-            ],
-            "rule": (
-                f"Reply in {'English' if lang == 'en' else 'warm concise Arabic'}. "
-                "Acknowledge captured_so_far if non-empty, list ONLY the exact options and price_jod values, "
-                "and ask which option + quantity they want. NEVER pick one option on their behalf."
-            ),
-        }
-        return self._generate_reply(
-            purpose="Disambiguate generic item request with exact catalog options",
-            raw_customer_text=raw_customer_text,
-            verified_facts=facts,
-            fallback_reply=fallback_reply,
-            allow_welcome=False,
-            chat_history=chat_history,
+        ask_count = int((draft.slot_ask_counts or {}).get("item_disambiguation", 0)) if draft else 0
+        draft_with_q = (
+            draft.model_copy(update={"ambiguous_item_query": ambiguous_query})
+            if draft is not None
+            else OrderDraft(ambiguous_item_query=ambiguous_query)
         )
+        question = render_slot_question(
+            "item_disambiguation",
+            lang=lang,
+            ask_count=ask_count,
+            draft=draft_with_q,
+            ambiguous_candidates=candidates,
+        )
+        return f"{ack}\n{question}".strip() if ack else question
 
     def format_slot_pacing_reply(
         self,
@@ -281,8 +275,10 @@ class System2Responder:
         needs_name_hint: bool = False,
         extra_context: str = "",
         chat_history: list[dict[str, str]] | None = None,
+        supported_zones: list[DeliveryZone] | None = None,
     ) -> str:
-        """Acknowledge captured slots deterministically and ask for ONLY the next 1-2 missing slots."""
+        """Acknowledge captured slots deterministically and ask strictly ONE missing slot."""
+        _ = needs_name_hint
         lang = detect_reply_language(raw_customer_text, chat_history)
         ack = self._acknowledge_captured_summary(
             draft,
@@ -290,33 +286,17 @@ class System2Responder:
             item_prices=item_prices,
             lang=lang,
         )
+        target = missing_slots[0] if missing_slots else "customer_confirmation"
+        ask_count = int((draft.slot_ask_counts or {}).get(target, 0))
         next_q = self._format_missing_slots_prompt(
             missing_slots,
             lang=lang,
-            needs_name_hint=needs_name_hint,
+            draft=draft,
+            ask_count=ask_count,
+            supported_zones=supported_zones,
         )
-        fallback_reply = f"{ack}\n{next_q}".strip() if ack else next_q
-
-        facts = {
-            "reply_language": lang,
-            "captured_summary": ack,
-            "missing_slots": missing_slots,
-            "next_question": next_q,
-            "extra_context": extra_context,
-            "rule": (
-                f"Reply in {'English' if lang == 'en' else 'warm concise Jordanian/Levantine Arabic'}. "
-                "Acknowledge what was captured using ONLY prices/fees in captured_summary, "
-                "and ask ONLY for next_question (1-2 short sentences, zero menu brochure dumps, NEVER confirm the order yet)."
-            ),
-        }
-        return self._generate_reply(
-            purpose="Acknowledge captured slots and ask for next 1-2 missing slots",
-            raw_customer_text=raw_customer_text,
-            verified_facts=facts,
-            fallback_reply=fallback_reply,
-            allow_welcome=False,
-            chat_history=chat_history,
-        )
+        sections = [p for p in (ack, extra_context.strip(), next_q) if p]
+        return "\n".join(sections).strip()
 
     def format_fast_inquiry_reply(
         self,
@@ -328,6 +308,7 @@ class System2Responder:
         audio_mime: str = "audio/wav",
         chat_history: list[dict[str, str]] | None = None,
         active_draft: OrderDraft | None = None,
+        supported_zones: list[DeliveryZone] | None = None,
     ) -> str:
         """Build a concise, language-matched answer for price/delivery inquiries & mid-order digressions."""
         lang = detect_reply_language(raw_question, chat_history)
@@ -374,9 +355,30 @@ class System2Responder:
 
         resume_prompt = ""
         if active_draft is not None and active_draft.is_active():
-            missing = active_draft.missing_slots()
-            if missing:
-                q = self._format_missing_slots_prompt(missing, lang=lang)
+            if active_draft.rejected_zone_query and active_draft.fulfillment_method != "pickup":
+                q = (
+                    render_unsupported_zone_message(
+                        active_draft.rejected_zone_query,
+                        supported_zones,
+                        lang=lang,
+                    )
+                    if supported_zones
+                    else render_slot_question("delivery_zone", lang=lang, draft=active_draft)
+                )
+            else:
+                missing = active_draft.missing_slots()
+                if missing:
+                    q = render_slot_question(
+                        missing[0],
+                        lang=lang,
+                        draft=active_draft,
+                        supported_zones=supported_zones,
+                    )
+                elif active_draft.awaiting_slot == "customer_confirmation":
+                    q = render_confirmation_reprompt(lang)
+                else:
+                    q = ""
+            if q:
                 resume_prompt = (
                     f"\nTo continue your order: {q}"
                     if lang == "en"
@@ -433,32 +435,13 @@ class System2Responder:
         audio_mime: str = "audio/wav",
         chat_history: list[dict[str, str]] | None = None,
     ) -> str:
-        """Ask concisely for missing order fields in the customer's language."""
+        """Ask concisely for missing order fields via deterministic gate templates."""
+        _ = (audio_bytes, audio_mime)
         lang = detect_reply_language(raw_customer_text, chat_history)
-        if suggested_question:
-            fallback_reply = suggested_question
-        else:
-            fallback_reply = self._format_missing_slots_prompt(missing_fields, lang=lang)
-
-        facts = {
-            "reply_language": lang,
-            "missing_fields": missing_fields,
-            "extra_context": extra_context or "",
-            "rule": (
-                f"Reply in {'English' if lang == 'en' else 'warm Jordanian/Levantine Arabic'}. "
-                "Ask ONLY for missing_fields in 1-2 short direct sentences. Zero greetings or brochure dumps."
-            ),
-        }
-        return self._generate_reply(
-            purpose="Short direct clarification question",
-            raw_customer_text=raw_customer_text,
-            verified_facts=facts,
-            fallback_reply=fallback_reply,
-            allow_welcome=False,
-            audio_bytes=audio_bytes,
-            audio_mime=audio_mime,
-            chat_history=chat_history,
-        )
+        question = suggested_question or self._format_missing_slots_prompt(missing_fields, lang=lang)
+        if extra_context and extra_context.strip():
+            return f"{extra_context.strip()}\n{question}".strip()
+        return question
 
     def format_pending_owner_reply(
         self,
@@ -847,9 +830,9 @@ class System2Responder:
         audio_mime: str = "audio/wav",
         chat_history: list[dict[str, str]] | None = None,
     ) -> str:
-        """Generate a grounded reply via Cloudflare Workers AI failover -> Gemini -> fallback."""
+        """Generate a grounded reply via Coarena DeepSeek -> Cloudflare -> Gemini -> fallback."""
         self.last_llm_errors = []
-        if not self.settings.gemini_api_key and not self.cloudflare.available:
+        if not self.coarena.available and not self.cloudflare.available and not self.settings.gemini_api_key:
             if self.settings.strict_live_ai and not self.settings.local_fallback:
                 raise RuntimeError(
                     "No LLM provider configured while STRICT_LIVE_AI=true and LOCAL_FALLBACK=false."
@@ -904,7 +887,20 @@ class System2Responder:
             f"<verified_facts>\n{facts_json}\n</verified_facts>"
         )
 
-        # Primary: Cloudflare Workers AI ordered failover chain (text-only).
+        # Primary: Coarena (DeepSeek V4.1 Flash 1017, text-only).
+        if audio_bytes is None and self.coarena.available:
+            ca = self.coarena.generate(
+                prompt=user_prompt,
+                system_prompt=system_prompt,
+                json_mode=False,
+                max_tokens=MIN_MAX_TOKENS,
+                temperature=CONVERSATIONAL_TEMPERATURE,
+            )
+            self.last_llm_errors.extend(self.coarena.last_errors)
+            if ca is not None and ca.text:
+                return ca.text
+
+        # Failover: Cloudflare Workers AI ordered failover chain (text-only).
         if audio_bytes is None and self.cloudflare.available:
             cf = self.cloudflare.generate(
                 prompt=user_prompt,

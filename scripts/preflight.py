@@ -22,6 +22,45 @@ from src.config import PROJECT_ROOT, get_active_settings  # noqa: E402
 from src.observability.tracing import redact_secrets  # noqa: E402
 
 
+def _probe_coarena(api_key: str, base_url: str, models: list[str]) -> dict[str, Any]:
+    if not api_key:
+        return {"status": "NOT_CONFIGURED", "working_model": None, "detail": "COARENA_API_KEY missing"}
+    endpoint = f"{base_url.rstrip('/')}/chat/completions"
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    last_err = ""
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            for model_name in models:
+                try:
+                    resp = client.post(
+                        endpoint,
+                        headers=headers,
+                        json={
+                            "model": model_name,
+                            "messages": [{"role": "user", "content": "Reply strictly with OK."}],
+                            "max_tokens": 16,
+                            "temperature": 0.0,
+                        },
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        choices = data.get("choices") or []
+                        txt = ""
+                        if choices and isinstance(choices[0], dict):
+                            txt = str(((choices[0].get("message") or {}).get("content")) or "").strip()
+                        return {
+                            "status": "LIVE",
+                            "working_model": model_name,
+                            "detail": f"Responded ({len(txt)} chars)",
+                        }
+                    last_err = redact_secrets(f"HTTP {resp.status_code}: {resp.text[:140]}")
+                except Exception as exc:  # noqa: BLE001
+                    last_err = redact_secrets(str(exc))[:160]
+        return {"status": "ERROR", "working_model": None, "detail": last_err or "All Coarena models failed"}
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "ERROR", "working_model": None, "detail": redact_secrets(str(exc))[:160]}
+
+
 def _probe_gemini(api_key: str, models: list[str]) -> dict[str, Any]:
     if not api_key:
         return {"status": "NOT_CONFIGURED", "working_model": None, "detail": "GEMINI_API_KEY missing"}
@@ -85,6 +124,7 @@ def run_preflight(*, skip_network: bool = False, require_live: bool = False) -> 
     env_exists = (PROJECT_ROOT / ".env").exists()
     settings.ensure_runtime_dirs()
 
+    coarena_key = (settings.coarena_api_key or "").strip()
     gemini_key = (settings.gemini_api_key or "").strip()
     tg_token = (settings.telegram_bot_token or "").strip()
     eleven_key = (settings.elevenlabs_api_key or "").strip()
@@ -94,6 +134,11 @@ def run_preflight(*, skip_network: bool = False, require_live: bool = False) -> 
     wa_live = bool((settings.whatsapp_phone_number_id or "").strip() and (settings.whatsapp_access_token or "").strip())
 
     if skip_network:
+        coarena_probe = {
+            "status": "CONFIGURED_SKIPPED" if coarena_key else "NOT_CONFIGURED",
+            "working_model": settings.coarena_model if coarena_key else None,
+            "detail": "--skip-network used",
+        }
         gemini_probe = {
             "status": "CONFIGURED_SKIPPED" if gemini_key else "NOT_CONFIGURED",
             "working_model": settings.gemini_planner_model if gemini_key else None,
@@ -105,14 +150,24 @@ def run_preflight(*, skip_network: bool = False, require_live: bool = False) -> 
             "detail": "--skip-network used",
         }
     else:
+        coarena_probe = _probe_coarena(coarena_key, settings.coarena_base_url, settings.coarena_model_chain)
         gemini_probe = _probe_gemini(gemini_key, settings.gemini_planner_chain)
         tg_probe = _probe_telegram(tg_token, settings.telegram_mode)
+
+    primary_probe = coarena_probe if coarena_key else gemini_probe
+    primary_model = (
+        coarena_probe.get("working_model") or settings.coarena_model
+        if coarena_key
+        else (gemini_probe.get("working_model") or settings.gemini_planner_model)
+    )
 
     report = {
         "env_file_present": env_exists,
         "local_fallback": settings.local_fallback,
         "strict_live_ai": settings.strict_live_ai,
+        "llm_primary_provider": settings.llm_primary_provider,
         "keys": {
+            "COARENA_API_KEY": "PRESENT (redacted)" if coarena_key else "MISSING",
             "GEMINI_API_KEY": "PRESENT (redacted)" if gemini_key else "MISSING",
             "TELEGRAM_BOT_TOKEN": "PRESENT (redacted)" if tg_token else "MISSING",
             "ELEVENLABS_API_KEY": "PRESENT (redacted)" if eleven_key else "MISSING",
@@ -120,9 +175,11 @@ def run_preflight(*, skip_network: bool = False, require_live: bool = False) -> 
             "WHATSAPP_ACCESS_TOKEN": "PRESENT (redacted)" if wa_live else "MISSING",
         },
         "backends": {
-            "planner_llm": gemini_probe["status"],
-            "planner_model": gemini_probe.get("working_model") or settings.gemini_planner_model,
-            "planner_detail": gemini_probe.get("detail"),
+            "planner_llm": primary_probe["status"],
+            "planner_model": primary_model,
+            "planner_detail": primary_probe.get("detail"),
+            "coarena_primary": coarena_probe["status"],
+            "coarena_model": settings.coarena_model,
             "telegram_primary": tg_probe["status"],
             "telegram_mode": settings.telegram_mode,
             "telegram_bot": tg_probe.get("bot_username"),
@@ -140,14 +197,15 @@ def run_preflight(*, skip_network: bool = False, require_live: bool = False) -> 
         },
     }
 
+    has_any_llm = bool(coarena_key or gemini_key)
     blocking_error = False
-    if gemini_probe["status"] == "ERROR":
+    if primary_probe["status"] == "ERROR":
         blocking_error = True
     if tg_probe["status"] == "ERROR":
         blocking_error = True
-    if settings.strict_live_ai and not gemini_key:
+    if settings.strict_live_ai and not has_any_llm:
         blocking_error = True
-    if require_live and (not gemini_key or not tg_token):
+    if require_live and (not has_any_llm or not tg_token):
         blocking_error = True
 
     report["preflight_ok"] = not blocking_error

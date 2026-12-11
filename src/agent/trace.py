@@ -207,7 +207,7 @@ class WatchdogTracker:
             )
 
     def check_plan_rate_limit(self, ledger: AuditLedger, thread_id: str) -> None:
-        """Enforce per-thread plan-revision rate limit (default 6/min)."""
+        """Enforce per-thread plan-revision rate limit (default 15/min)."""
         allowed = ledger.check_and_record_rate_limit(
             channel="agent_plan",
             chat_hash=thread_id,

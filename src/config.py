@@ -60,9 +60,15 @@ class Settings(BaseSettings):
     gemini_fallback_models: str = Field(default="gemini-3.8-flash,gemini-3.6-flash,gemini-3.5-flash")
     openjev_model: str = Field(default="openjev-latest")
 
-    # Primary LLM provider: Cloudflare Workers AI (OpenAI-compatible endpoint).
-    # Gemini remains the ordered fallback when Cloudflare is unavailable or fails.
-    llm_primary_provider: str = Field(default="cloudflare")
+    # Primary LLM provider: Coarena (DeepSeek V4.1 Flash 1017, OpenAI-compatible)
+    # with automatic failover to Cloudflare Workers AI -> Gemini -> deterministic fallback.
+    llm_primary_provider: str = Field(default="coarena")
+    coarena_api_key: str = Field(default="")
+    coarena_model: str = Field(default="deepseek-v4-1-flash-1017")
+    coarena_fallback_models: str = Field(default="")
+    coarena_base_url: str = Field(default="https://coarena.ai/api/v1")
+    coarena_timeout_sec: float = Field(default=20.0, ge=1.0)
+
     cloudflare_account_id: str = Field(default="")
     cloudflare_api_token: str = Field(default="")
     cloudflare_model: str = Field(default="@cf/openai/gpt-oss-120b")
@@ -91,7 +97,7 @@ class Settings(BaseSettings):
     agent_max_wall_sec: float = Field(default=45.0, ge=1.0)
     agent_max_tokens: int = Field(default=24000, ge=500)
     agent_max_cost_usd: float = Field(default=0.05, ge=0.001)
-    agent_plan_rate_limit_per_min: int = Field(default=6, ge=1)
+    agent_plan_rate_limit_per_min: int = Field(default=15, ge=1)
 
     # Proactive Scheduler (C1)
     proactive_scheduler_enabled: bool = Field(default=True)
@@ -147,6 +153,13 @@ class Settings(BaseSettings):
     @property
     def invoice_dir_path(self) -> Path:
         return self.resolve_path(self.invoice_output_dir)
+
+    @property
+    def coarena_model_chain(self) -> list[str]:
+        """Ordered deduplicated list of configured Coarena models."""
+        primary = (self.coarena_model or "").strip()
+        extras = [m.strip() for m in self.coarena_fallback_models.split(",") if m.strip()]
+        return list(dict.fromkeys([*([primary] if primary else []), *extras]))
 
     @property
     def cloudflare_model_chain(self) -> list[str]:

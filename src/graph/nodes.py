@@ -25,6 +25,7 @@ from contracts.mcp_contracts import (
     UpsertOrderRequest,
 )
 from contracts.schemas import (
+    CAKE_INSCRIPTION_NONE,
     DeliveryMode,
     DeliveryZone,
     ExtractedItem,
@@ -41,6 +42,7 @@ from contracts.schemas import (
     PricingBreakdown,
     STTResult,
     System1TriageResult,
+    is_valid_customer_name,
 )
 from src.agent.artifacts import load_behavior_artifacts
 from src.agent.executor import PlanExecutor, verify_numeric_grounding
@@ -74,6 +76,16 @@ from src.engine.menu_matcher import MenuMatcher, normalize_arabic
 from src.engine.money import quantize_jod, to_decimal
 from src.engine.pricing import PricingEngine
 from src.engine.scheduler import OvenScheduler
+from src.engine.slot_gate import (
+    SlotGateDecision,
+    compute_order_summary_hash,
+    evaluate_slot_gate,
+    is_pure_customer_confirmation,
+    render_confirmation_reprompt,
+    render_customer_echo_summary,
+    render_slot_question,
+    render_unsupported_zone_message,
+)
 from src.graph.mcp_gateway import MCPToolGateway
 from src.graph.state import MicroCraftState, compute_reply_hash, merge_order_draft
 from src.senses.audio_utils import detect_audio_mime_type
@@ -86,6 +98,16 @@ from src.system2.responder import System2Responder, detect_reply_language
 
 class MicroCraftNodes:
     """Container binding deterministic engines, S1/S2 models, ledger, and FastMCP gateway."""
+
+    @staticmethod
+    def _select_persisted_plan(state: MicroCraftState, plan: Any) -> dict[str, Any]:
+        """Preserve the non-empty item/pricing DAG across follow-up slot/confirm turns."""
+        if getattr(plan, "steps", None):
+            return plan.model_dump()
+        prior_plan = state.get("agent_plan")
+        if isinstance(prior_plan, dict) and prior_plan.get("steps"):
+            return {**prior_plan, "plan_id": plan.plan_id}
+        return plan.model_dump()
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -115,9 +137,18 @@ class MicroCraftNodes:
             scheduler=self.scheduler,
         )
         self.det_planner = DeterministicPlanner(settings, self.menu_matcher)
+        has_coarena = (
+            settings.llm_primary_provider.lower() in {"coarena", "auto"}
+            and bool((settings.coarena_api_key or "").strip())
+        )
+        has_cloudflare = (
+            settings.llm_primary_provider.lower() in {"coarena", "cloudflare", "auto"}
+            and bool((settings.cloudflare_account_id or "").strip() and (settings.cloudflare_api_token or "").strip())
+        )
+        has_live_planner = has_coarena or has_cloudflare or bool((settings.gemini_api_key or "").strip())
         self.planner: Any = (
             GeminiPlanner(settings, self.menu_matcher)
-            if settings.gemini_api_key
+            if has_live_planner
             else self.det_planner
         )
         self.executor = PlanExecutor(
@@ -126,9 +157,14 @@ class MicroCraftNodes:
             registry=self.tool_registry,
             broadcaster=self.broadcaster,
         )
-        self.last_planner_mode: str = (
-            "gemini" if settings.gemini_api_key else "deterministic_fallback"
-        )
+        if has_coarena:
+            self.last_planner_mode: str = "coarena"
+        elif has_cloudflare:
+            self.last_planner_mode = "cloudflare"
+        elif (settings.gemini_api_key or "").strip():
+            self.last_planner_mode = "gemini"
+        else:
+            self.last_planner_mode = "deterministic_fallback"
         self._artifact_versions = load_behavior_artifacts()["versions"]
 
     @staticmethod
@@ -211,6 +247,12 @@ class MicroCraftNodes:
                 merged["replace_items"] = True
             if merged.get("awaiting_slot") is None:
                 merged["clear_awaiting_slot"] = True
+            if merged.get("rejected_zone_query") is None and prior_draft.rejected_zone_query:
+                merged["clear_rejected_zone_query"] = True
+            if merged.get("requested_datetime") is None and prior_draft.requested_datetime:
+                merged["clear_requested_datetime"] = True
+            if not merged.get("customer_confirmed") and merged.get("summary_hash") is None:
+                merged["clear_confirmation"] = True
         return merged
 
     def _draft_context(self, state: MicroCraftState) -> dict[str, Any]:
@@ -231,6 +273,11 @@ class MicroCraftNodes:
             unit_price = float(cat.price_jod)
             qty = float(it.quantity)
             line_total = max(0.001, float(quantize_jod(to_decimal(unit_price) * to_decimal(qty))))
+            raw_insc = it.custom_inscription
+            if raw_insc == CAKE_INSCRIPTION_NONE:
+                raw_insc = None
+            elif not raw_insc and cat.is_custom_cake and draft.cake_inscription not in (None, "", CAKE_INSCRIPTION_NONE):
+                raw_insc = draft.cake_inscription
             lines.append(
                 MatchedOrderLine(
                     item_id=cat.item_id,
@@ -244,7 +291,7 @@ class MicroCraftNodes:
                     line_total_jod=line_total,
                     is_custom_cake=cat.is_custom_cake,
                     servings=it.servings,
-                    custom_inscription=it.custom_inscription,
+                    custom_inscription=raw_insc,
                     allergy_exclusions=list(it.allergy_exclusions),
                     contains_allergens=list(cat.contains_allergens),
                 )
@@ -264,7 +311,11 @@ class MicroCraftNodes:
         item_prices: dict[str, float] | None = None,
         needs_name_hint: bool = False,
         chat_history: list[dict[str, str]] | None = None,
+        gate_decision: SlotGateDecision | None = None,
+        supported_zones: list[DeliveryZone] | None = None,
+        ambiguous_candidates: list[MenuCatalogItem] | None = None,
     ) -> tuple[str, bool]:
+        _ = needs_name_hint
         prev_reply = (prior_draft.last_bot_reply or "").strip()
         prev_hash = prior_draft.last_bot_reply_hash or ""
         if not prev_reply:
@@ -278,42 +329,66 @@ class MicroCraftNodes:
             return candidate_reply, False
 
         lang = detect_reply_language(raw_text, chat_history)
-        if merged_draft.ambiguous_item_query and not merged_draft.items:
-            cands = self.menu_matcher.is_ambiguous_item_query(merged_draft.ambiguous_item_query) or []
-            ack = self.s2_responder._acknowledge_captured_summary(
-                merged_draft, zone_fee_jod=zone_fee_jod, lang=lang
+        zones_arg = supported_zones or self.menu_matcher.zones
+        if gate_decision is not None and gate_decision.action == "UNSUPPORTED_ZONE":
+            repaired = render_unsupported_zone_message(
+                gate_decision.rejected_zone_query or (merged_draft.rejected_zone_query or ""),
+                zones_arg,
+                lang=lang,
+                ask_count=gate_decision.ask_count + 1,
             )
-            if lang == "en":
-                opts = ", ".join(f"{c.name_en} ({c.price_jod:.2f} JOD)" for c in cands[:4])
-                repaired = (
-                    f"{ack} Please choose which item and quantity you'd like ({opts}).".strip()
-                )
-            else:
-                opts = "، ".join(f"{c.name_ar} ({c.price_jod:.2f} د.أ)" for c in cands[:4])
-                repaired = (
-                    f"{ack} أي صنف بتحب تختار وكم الكمية؟ ({opts})".strip()
-                )
-        else:
+        elif gate_decision is not None and gate_decision.target_slot:
             ack = self.s2_responder._acknowledge_captured_summary(
                 merged_draft,
                 zone_fee_jod=zone_fee_jod,
                 item_prices=item_prices,
                 lang=lang,
             )
-            next_q = self.s2_responder._format_missing_slots_prompt(
-                missing_slots, lang=lang, needs_name_hint=needs_name_hint
+            q_part = render_slot_question(
+                gate_decision.target_slot,
+                lang=lang,
+                ask_count=gate_decision.ask_count + 1,
+                draft=merged_draft,
+                ambiguous_candidates=ambiguous_candidates,
+                supported_zones=zones_arg,
             )
-            repaired = f"{ack}\n{next_q}".strip() if ack else next_q
+            repaired = f"{ack}\n{q_part}".strip() if ack and user_gave_new_info else q_part
+        elif merged_draft.ambiguous_item_query and not merged_draft.items:
+            cands = ambiguous_candidates or (
+                self.menu_matcher.is_ambiguous_item_query(merged_draft.ambiguous_item_query) or []
+            )
+            repaired = render_slot_question(
+                "item_disambiguation",
+                lang=lang,
+                ask_count=int(merged_draft.slot_ask_counts.get("item_disambiguation", 0)) + 1,
+                draft=merged_draft,
+                ambiguous_candidates=cands,
+            )
+        else:
+            target = missing_slots[0] if missing_slots else "item"
+            repaired = render_slot_question(
+                target,
+                lang=lang,
+                ask_count=int(merged_draft.slot_ask_counts.get(target, 0)) + 1,
+                draft=merged_draft,
+                supported_zones=zones_arg,
+            )
 
         if compute_reply_hash(repaired) == prev_hash or (
             float(fuzz.ratio(normalize_arabic(repaired), normalize_arabic(prev_reply))) >= 95.0
         ):
-            hint = (
-                " Please include the specific item name & quantity (e.g., 1 Belgian Chocolate Cake)."
-                if lang == "en"
-                else " يرجى توضيح الصنف والكمية (مثلاً: 1 كيكة شوكولاتة)."
+            target = (
+                gate_decision.target_slot
+                if gate_decision and gate_decision.target_slot
+                else (missing_slots[0] if missing_slots else "item")
             )
-            repaired = f"{repaired}{hint}".strip()
+            hint = (
+                f" ({render_slot_question(target, lang=lang, ask_count=2, draft=merged_draft, supported_zones=zones_arg)})"
+                if lang == "en"
+                else f" ({render_slot_question(target, lang=lang, ask_count=2, draft=merged_draft, supported_zones=zones_arg)})"
+            )
+            if hint not in repaired:
+                repaired = f"{repaired}\n{hint.strip()}".strip()
         return repaired, True
 
     @staticmethod
@@ -640,6 +715,7 @@ class MicroCraftNodes:
                 audio_mime=audio_mime,
                 chat_history=state.get("chat_history"),
                 active_draft=draft_arg,
+                supported_zones=matcher.zones,
             )
             llm_errors.extend(getattr(self.s2_responder, "last_llm_errors", []))
         except Exception as exc:
@@ -666,6 +742,7 @@ class MicroCraftNodes:
                     audio_bytes=None,
                     chat_history=None,
                     active_draft=draft_arg,
+                    supported_zones=matcher.zones,
                 )
             grounded_ok2, _ = verify_numeric_grounding(reply, facts)
             if not grounded_ok2:
@@ -973,7 +1050,7 @@ class MicroCraftNodes:
 
         try:
             watchdog.check_plan_rate_limit(self.ledger, thread_id)
-            prior_state = state.get("pending_clarification_state")
+            prior_state = None if prior_draft.is_active() else state.get("pending_clarification_state")
             audio_bytes, audio_mime = self._turn_audio(state)
             try:
                 extraction = await asyncio.wait_for(
@@ -1039,6 +1116,11 @@ class MicroCraftNodes:
                             or "العنوان المسجل بالطلب السابق"
                         )
                     repeat_default_date = extraction.requested_date_raw or "اليوم"
+                    prev_cust_name = (
+                        str(existing_order.get("customer_name") or "").strip()
+                        if is_valid_customer_name(existing_order.get("customer_name"))
+                        else None
+                    )
                     extraction = extraction.model_copy(
                         update={
                             "items": rebuilt_items,
@@ -1046,6 +1128,7 @@ class MicroCraftNodes:
                             "delivery_zone_raw": extraction.delivery_zone_raw or zone_raw,
                             "delivery_address_notes": extraction.delivery_address_notes or repeat_default_address,
                             "requested_date_raw": repeat_default_date,
+                            "customer_name": extraction.customer_name or prev_cust_name,
                             "target_order_id": existing_order["order_id"],
                             "missing_fields": [],
                             "clarification_question_ar": None,
@@ -1131,6 +1214,8 @@ class MicroCraftNodes:
                                 name_ar=line.name_ar,
                                 name_en=line.name_en,
                                 quantity=line.quantity,
+                                quantity_explicit=False,
+                                is_custom_cake=line.is_custom_cake,
                                 servings=line.servings,
                                 custom_inscription=line.custom_inscription,
                                 allergy_exclusions=list(line.allergy_exclusions),
@@ -1139,13 +1224,18 @@ class MicroCraftNodes:
                         ],
                         "quantity_explicit": False,
                         "awaiting_slot": "quantity",
+                        "record_asked_slot": "quantity",
                         "last_bot_reply": reply,
                         "last_bot_reply_hash": compute_reply_hash(reply),
                     }
+                    if is_valid_customer_name(state.get("customer_name")):
+                        bare_draft_update["customer_name"] = str(state.get("customer_name")).strip()
                     if zone is not None and zone.available:
                         bare_draft_update["fulfillment_method"] = "delivery"
                         bare_draft_update["delivery_zone"] = zone.name_ar
+                        bare_draft_update["zone_id"] = zone.zone_id
                         bare_draft_update["delivery_zone_id"] = zone.zone_id
+                        bare_draft_update["delivery_fee_jod"] = zone.fee_jod
                     return {
                         "active_plan_id": plan_id,
                         "planner_mode": self.last_planner_mode,
@@ -1224,7 +1314,11 @@ class MicroCraftNodes:
             self.last_planner_mode = (
                 "deterministic_fallback"
                 if plan.model_used == "deterministic_fallback"
-                else ("cloudflare" if plan.model_used.startswith("cloudflare") else "gemini")
+                else (
+                    "coarena"
+                    if plan.model_used.startswith("coarena")
+                    else ("cloudflare" if plan.model_used.startswith("cloudflare") else "gemini")
+                )
             )
             active_phases = (
                 compute_active_phases(plan.sub_goals) if plan.sub_goals else initial_phases
@@ -1290,7 +1384,7 @@ class MicroCraftNodes:
                 dispatches = await self._maybe_send_whatsapp_reply(state, reply)
                 return {
                     "active_plan_id": plan.plan_id,
-                    "agent_plan": plan.model_dump(),
+                    "agent_plan": self._select_persisted_plan(state, plan),
                     "planner_mode": self.last_planner_mode,
                     "active_phases": active_phases,
                     "execution_path": "AGENT_OUT_OF_SCOPE",
@@ -1344,7 +1438,7 @@ class MicroCraftNodes:
                 dispatches = await self._maybe_send_whatsapp_reply(state, reply)
                 return {
                     "active_plan_id": plan.plan_id,
-                    "agent_plan": plan.model_dump(),
+                    "agent_plan": self._select_persisted_plan(state, plan),
                     "planner_mode": self.last_planner_mode,
                     "active_phases": active_phases,
                     "execution_path": "AGENT_INQUIRY",
@@ -1364,87 +1458,11 @@ class MicroCraftNodes:
                 }
 
             # ------------------------------------------------------------------
-            # Stateful OrderDraft Resolution & Merging (No multi-turn amnesia)
+            # Zone Matcher Gate + Stateful OrderDraft Merge + Deterministic Gate
             # ------------------------------------------------------------------
             turn_zone: DeliveryZone | None = None
             if extraction.delivery_zone_raw:
                 turn_zone = self.menu_matcher.match_zone(extraction.delivery_zone_raw)
-
-            # Out-of-zone polite rejection (do NOT overwrite collected OrderDraft with invalid zone)
-            if turn_zone is not None and not turn_zone.available:
-                a_hash_uz = stable_args_hash({"zone": turn_zone.zone_id})
-                self.ledger.record_facts_batch(
-                    [
-                        {
-                            "thread_id": thread_id,
-                            "plan_id": plan.plan_id,
-                            "fact_key": f"zone:{turn_zone.zone_id}",
-                            "value": {
-                                "name_ar": turn_zone.name_ar,
-                                "name_en": turn_zone.name_en,
-                                "fee_jod": turn_zone.fee_jod,
-                                "available": False,
-                            },
-                            "tool_name": "lookup_zone_fee",
-                            "args_hash": a_hash_uz,
-                        }
-                    ]
-                )
-                if lang == "en":
-                    reply = (
-                        f"Sorry, delivery to {turn_zone.name_en} is currently unavailable. "
-                        "We deliver across Amman (Abdoun, Khalda, Tabarbour), Zarqa, and Salt, "
-                        "or you can choose free pickup from our Tabarbour bakery."
-                    )
-                else:
-                    reply = (
-                        f"نعتذر جداً، حالياً التوصيل غير متوفر إلى {turn_zone.name_ar}. "
-                        "نوصل داخل عمّان (عبدون، خلدا، طبربور) والزرقاء والسلط، أو الاستلام مجاناً من مطبخنا في طبربور."
-                    )
-                reply, _ = self._apply_anti_repetition_guard(
-                    candidate_reply=reply,
-                    prior_draft=prior_draft,
-                    merged_draft=prior_draft,
-                    raw_text=raw_text,
-                    user_gave_new_info=True,
-                    missing_slots=["delivery_zone"],
-                    chat_history=chat_history,
-                )
-                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
-                uz_draft_update = {
-                    "awaiting_slot": "delivery_zone",
-                    "last_bot_reply": reply,
-                    "last_bot_reply_hash": compute_reply_hash(reply),
-                }
-                return {
-                    "active_plan_id": plan.plan_id,
-                    "agent_plan": plan.model_dump(),
-                    "planner_mode": self.last_planner_mode,
-                    "active_phases": active_phases,
-                    "extraction_result": extraction.model_dump(),
-                    "pending_clarification_state": prior_state,
-                    "order_draft": self._emit_draft_update(
-                        state, prior_draft, uz_draft_update
-                    ),
-                    "matched_lines": [
-                        m.model_dump() for m in self._materialize_matched_lines(prior_draft)
-                    ],
-                    "delivery_zone": turn_zone.model_dump(),
-                    "clarification_needed": True,
-                    "execution_path": "ORDER_SLOT_FILL",
-                    "customer_reply": reply,
-                    "whatsapp_dispatches": dispatches,
-                    "audit_hashes": audit_hashes,
-                    "chat_history": [{"role": "assistant", "text": reply}],
-                    "trace_events": [
-                        {
-                            "step": "agent_plan_execute",
-                            "plan_id": plan.plan_id,
-                            "zone_unavailable": turn_zone.zone_id,
-                            "llm_errors": llm_errors,
-                        }
-                    ],
-                }
 
             turn_matched, raw_unmatched = self.menu_matcher.match_items(extraction.items)
             ambig_query = extraction.ambiguous_item_query
@@ -1468,7 +1486,7 @@ class MicroCraftNodes:
                     ambig_query = normalize_arabic(raw_text) or raw_text.strip()
                     ambig_candidates = direct_cand
 
-            # Also check if partial unmatched items when no confirmed items exist anywhere
+            # Pure unmatched item when NO confirmed items exist anywhere
             if (
                 has_order_goal
                 and true_unmatched
@@ -1476,32 +1494,34 @@ class MicroCraftNodes:
                 and not prior_draft.items
                 and not ambig_query
             ):
-                if lang == "en":
-                    fb_item = (
-                        "Sorry, I couldn't match that item to our bakery menu. "
-                        "Could you tell me the item name (e.g., Chocolate Cake, Kunafa, Maamoul, Musakhan)?"
-                    )
-                else:
-                    fb_item = (
-                        "عذراً، ما قدرنا نطابق الصنف المطلوب مع قائمتنا. "
-                        "ممكن تكتب اسم الصنف (مثل: كيكة شوكو، كنافة، معمول بالتمر، منسف)؟"
-                    )
-                reply = fb_item
+                reply = render_slot_question(
+                    "item",
+                    lang=lang,
+                    ask_count=int(prior_draft.slot_ask_counts.get("item", 0)),
+                )
                 draft_err_update: dict[str, Any] = {
-                    "awaiting_slot": "items",
+                    "awaiting_slot": "item",
+                    "record_asked_slot": "item",
                     "last_bot_reply": reply,
                     "last_bot_reply_hash": compute_reply_hash(reply),
                 }
-                if extraction.delivery_mode in {"delivery", "pickup"}:
-                    draft_err_update["fulfillment_method"] = extraction.delivery_mode
-                if turn_zone is not None and turn_zone.available:
+                if extraction.delivery_mode == "pickup":
+                    draft_err_update["fulfillment_method"] = "pickup"
+                    draft_err_update["delivery_fee_jod"] = 0.0
+                    draft_err_update["clear_rejected_zone_query"] = True
+                elif turn_zone is not None and turn_zone.available and turn_zone.zone_id != "PICKUP":
                     draft_err_update["fulfillment_method"] = "delivery"
                     draft_err_update["delivery_zone"] = turn_zone.name_ar
+                    draft_err_update["zone_id"] = turn_zone.zone_id
                     draft_err_update["delivery_zone_id"] = turn_zone.zone_id
+                    draft_err_update["delivery_fee_jod"] = turn_zone.fee_jod
+                    draft_err_update["clear_rejected_zone_query"] = True
+                elif extraction.delivery_mode == "delivery":
+                    draft_err_update["fulfillment_method"] = "delivery"
                 dispatches = await self._maybe_send_whatsapp_reply(state, reply)
                 return {
                     "active_plan_id": plan.plan_id,
-                    "agent_plan": plan.model_dump(),
+                    "agent_plan": self._select_persisted_plan(state, plan),
                     "planner_mode": self.last_planner_mode,
                     "active_phases": active_phases,
                     "extraction_result": extraction.model_dump(),
@@ -1528,18 +1548,48 @@ class MicroCraftNodes:
                 }
 
             draft_update: dict[str, Any] = {}
+            unavailable_zone_obj: DeliveryZone | None = None
             if extraction.delivery_mode == "pickup":
                 draft_update["fulfillment_method"] = "pickup"
-            elif extraction.delivery_mode == "delivery" or turn_zone is not None and turn_zone.available:
+                draft_update["delivery_fee_jod"] = 0.0
+                draft_update["clear_rejected_zone_query"] = True
+            elif turn_zone is not None and turn_zone.available and turn_zone.zone_id != "PICKUP":
                 draft_update["fulfillment_method"] = "delivery"
-
-            if (
-                turn_zone is not None
-                and turn_zone.available
-                and draft_update.get("fulfillment_method") != "pickup"
-            ):
                 draft_update["delivery_zone"] = turn_zone.name_ar
+                draft_update["zone_id"] = turn_zone.zone_id
                 draft_update["delivery_zone_id"] = turn_zone.zone_id
+                draft_update["delivery_fee_jod"] = turn_zone.fee_jod
+                draft_update["clear_rejected_zone_query"] = True
+            elif extraction.delivery_zone_raw and (turn_zone is None or not turn_zone.available):
+                # Zone Matcher Gate rejection: keep all other slots intact, do NOT store invalid zone
+                draft_update["fulfillment_method"] = "delivery"
+                if turn_zone is not None and not turn_zone.available:
+                    unavailable_zone_obj = turn_zone
+                    draft_update["rejected_zone_query"] = (
+                        turn_zone.name_en if lang == "en" else turn_zone.name_ar
+                    )
+                    a_hash_uz = stable_args_hash({"zone": turn_zone.zone_id})
+                    self.ledger.record_facts_batch(
+                        [
+                            {
+                                "thread_id": thread_id,
+                                "plan_id": plan.plan_id,
+                                "fact_key": f"zone:{turn_zone.zone_id}",
+                                "value": {
+                                    "name_ar": turn_zone.name_ar,
+                                    "name_en": turn_zone.name_en,
+                                    "fee_jod": turn_zone.fee_jod,
+                                    "available": False,
+                                },
+                                "tool_name": "lookup_zone_fee",
+                                "args_hash": a_hash_uz,
+                            }
+                        ]
+                    )
+                else:
+                    draft_update["rejected_zone_query"] = extraction.delivery_zone_raw.strip()
+            elif extraction.delivery_mode == "delivery":
+                draft_update["fulfillment_method"] = "delivery"
 
             if (
                 extraction.delivery_address_notes
@@ -1553,18 +1603,36 @@ class MicroCraftNodes:
 
             if extraction.requested_date_raw:
                 draft_update["requested_date_raw"] = extraction.requested_date_raw
+                if (
+                    prior_draft.requested_date_raw
+                    and extraction.requested_date_raw != prior_draft.requested_date_raw
+                ):
+                    draft_update["clear_requested_datetime"] = True
             if extraction.requested_time_raw:
                 draft_update["requested_time_raw"] = extraction.requested_time_raw
+                if (
+                    prior_draft.requested_time_raw
+                    and extraction.requested_time_raw != prior_draft.requested_time_raw
+                ):
+                    draft_update["clear_requested_datetime"] = True
             if repeat_default_date and not draft_update.get("requested_date_raw"):
                 draft_update["requested_date_raw"] = repeat_default_date
 
-            if extraction.customer_name:
-                draft_update["customer_name"] = extraction.customer_name
-            elif state.get("customer_name") not in (None, "", "عميل", "ضيف") and not prior_draft.customer_name:
-                draft_update["customer_name"] = str(state.get("customer_name"))
+            if extraction.customer_name and is_valid_customer_name(extraction.customer_name):
+                draft_update["customer_name"] = extraction.customer_name.strip()
+            elif not prior_draft.has_valid_customer_name() and is_valid_customer_name(state.get("customer_name")):
+                draft_update["customer_name"] = str(state.get("customer_name")).strip()
 
             if extraction.customer_phone:
                 draft_update["customer_phone"] = extraction.customer_phone
+
+            if extraction.cake_inscription and str(extraction.cake_inscription).strip():
+                draft_update["cake_inscription"] = str(extraction.cake_inscription).strip()
+            else:
+                for line in turn_matched:
+                    if line.is_custom_cake and line.custom_inscription:
+                        draft_update["cake_inscription"] = line.custom_inscription
+                        break
 
             exclusions_in_turn = [ex for line in turn_matched for ex in line.allergy_exclusions]
             turn_allergy = bool(policy.allergy_flag or exclusions_in_turn)
@@ -1582,6 +1650,8 @@ class MicroCraftNodes:
                 draft_update["injection_detected"] = True
             if extraction.discount_request_ignored:
                 draft_update["discount_request_ignored"] = True
+            if has_cancel_goal:
+                draft_update["cancel_requested"] = True
 
             norm_raw = normalize_arabic(raw_text)
             low_raw = raw_text.lower()
@@ -1594,22 +1664,31 @@ class MicroCraftNodes:
             )
 
             if turn_matched:
+                qty_exp_by_idx = [
+                    bool(it.quantity_explicit) for it in extraction.items
+                ]
                 draft_items_payload = [
                     OrderDraftItem(
                         sku=line.item_id,
                         name_ar=line.name_ar,
                         name_en=line.name_en,
                         quantity=line.quantity,
+                        quantity_explicit=(
+                            qty_exp_by_idx[idx] if idx < len(qty_exp_by_idx) else True
+                        ),
+                        is_custom_cake=line.is_custom_cake,
                         servings=line.servings,
                         custom_inscription=line.custom_inscription,
                         allergy_exclusions=list(line.allergy_exclusions),
                     ).model_dump()
-                    for line in turn_matched
+                    for idx, line in enumerate(turn_matched)
                 ]
                 draft_update["items"] = draft_items_payload
                 if is_item_replacement:
                     draft_update["replace_items"] = True
-                draft_update["quantity_explicit"] = True
+                draft_update["quantity_explicit"] = all(
+                    bool(it["quantity_explicit"]) for it in draft_items_payload
+                )
             elif prior_draft.items and not ambig_query:
                 has_unit_token = bool(
                     re.search(
@@ -1623,6 +1702,7 @@ class MicroCraftNodes:
                     or prior_draft.awaiting_slot == "quantity"
                     or is_item_replacement
                     or has_unit_token
+                    or extraction.self_correction_resolved
                 ):
                     qty_override = self._extract_quantity_fragment(
                         raw_text,
@@ -1632,12 +1712,14 @@ class MicroCraftNodes:
                     )
                     if qty_override is not None:
                         updated_last = prior_draft.items[-1].model_copy(
-                            update={"quantity": qty_override}
+                            update={"quantity": qty_override, "quantity_explicit": True}
                         )
                         replaced_list = [*prior_draft.items[:-1], updated_last]
                         draft_update["items"] = [it.model_dump() for it in replaced_list]
                         draft_update["replace_items"] = True
-                        draft_update["quantity_explicit"] = True
+                        draft_update["quantity_explicit"] = all(
+                            it.quantity_explicit for it in replaced_list
+                        )
 
             if ambig_query and not turn_matched:
                 draft_update["ambiguous_item_query"] = ambig_query
@@ -1658,8 +1740,8 @@ class MicroCraftNodes:
             resolved_zone: DeliveryZone | None = None
             if merged_draft.fulfillment_method == "pickup":
                 resolved_zone = self.menu_matcher.get_zone("PICKUP")
-            elif merged_draft.delivery_zone_id:
-                resolved_zone = self.menu_matcher.get_zone(merged_draft.delivery_zone_id)
+            elif merged_draft.zone_id:
+                resolved_zone = self.menu_matcher.get_zone(merged_draft.zone_id)
             elif merged_draft.delivery_zone:
                 resolved_zone = self.menu_matcher.match_zone(merged_draft.delivery_zone)
 
@@ -1675,14 +1757,28 @@ class MicroCraftNodes:
                 or merged_draft.ambiguous_item_query != prior_draft.ambiguous_item_query
                 or merged_draft.fulfillment_method != prior_draft.fulfillment_method
                 or merged_draft.delivery_zone != prior_draft.delivery_zone
+                or merged_draft.zone_id != prior_draft.zone_id
                 or merged_draft.delivery_address != prior_draft.delivery_address
                 or merged_draft.requested_date_raw != prior_draft.requested_date_raw
                 or merged_draft.requested_time_raw != prior_draft.requested_time_raw
                 or merged_draft.customer_name != prior_draft.customer_name
+                or merged_draft.cake_inscription != prior_draft.cake_inscription
                 or merged_draft.allergy_flag != prior_draft.allergy_flag
                 or merged_draft.injection_detected != prior_draft.injection_detected
                 or merged_draft.quantity_explicit != prior_draft.quantity_explicit
             )
+
+            # Customer Echo Confirmation check (pure confirmation vs edit/mixed reply)
+            if (
+                prior_draft.awaiting_slot == "customer_confirmation"
+                and not missing_slots
+                and not merged_draft.rejected_zone_query
+                and is_pure_customer_confirmation(raw_text, has_extracted_edits=user_gave_new_info)
+            ):
+                draft_update["customer_confirmed"] = True
+                merged_dict = merge_order_draft(prior_draft.model_dump(), draft_update) or {}
+                merged_draft = OrderDraft.model_validate(merged_dict)
+                merged_lines = self._materialize_matched_lines(merged_draft)
 
             merged_extraction = extraction.model_copy(
                 update={
@@ -1709,13 +1805,15 @@ class MicroCraftNodes:
                     "requested_time_raw": merged_draft.requested_time_raw,
                     "customer_name": merged_draft.customer_name,
                     "customer_phone": merged_draft.customer_phone,
-                    "missing_fields": missing_slots,
+                    "cake_inscription": merged_draft.cake_inscription,
+                    "missing_fields": [],
+                    "clarification_question_ar": None,
                     "injection_detected": merged_draft.injection_detected,
                     "discount_request_ignored": merged_draft.discount_request_ignored,
                 }
             )
 
-            # Record known items/zone/candidates into fact_ledger for B6 grounding on all replies
+            # Record known items/zone/candidates/address into fact_ledger for B6 grounding on all replies
             slot_fact_rows: list[dict[str, Any]] = []
             a_hash_slot = stable_args_hash({"plan": plan.plan_id})
             for line in merged_lines:
@@ -1766,191 +1864,318 @@ class MicroCraftNodes:
                         "args_hash": a_hash_slot,
                     }
                 )
+            if merged_draft.delivery_address:
+                slot_fact_rows.append(
+                    {
+                        "thread_id": thread_id,
+                        "plan_id": plan.plan_id,
+                        "fact_key": "delivery_address",
+                        "value": merged_draft.delivery_address,
+                        "tool_name": "order_draft",
+                        "args_hash": a_hash_slot,
+                    }
+                )
             if slot_fact_rows:
                 self.ledger.record_facts_batch(slot_fact_rows)
 
-            # Case 1: Generic item disambiguation ("عاوز كيكة" -> show 3-4 cake options, items == [])
-            if merged_draft.ambiguous_item_query and not merged_lines:
-                cands_for_reply = ambig_candidates or (
-                    self.menu_matcher.is_ambiguous_item_query(merged_draft.ambiguous_item_query)
-                    or []
+            extra_notes: list[str] = list(inquiry_lines)
+            if merged_draft.injection_detected or merged_draft.discount_request_ignored:
+                extra_notes.append(
+                    "Catalog prices are fixed — manual discounts cannot be applied."
+                    if lang == "en"
+                    else "ملاحظة: الأسعار ثابتة حسب المنيو ولا يمكن تطبيق خصومات يدوية."
                 )
-                try:
-                    reply = await asyncio.to_thread(
-                        self.s2_responder.format_disambiguation_reply,
-                        raw_customer_text=raw_text,
-                        ambiguous_query=merged_draft.ambiguous_item_query,
-                        candidates=cands_for_reply,
-                        draft=merged_draft,
-                        zone_fee_jod=resolved_zone.fee_jod if resolved_zone else None,
-                        chat_history=chat_history,
-                    )
-                    llm_errors.extend(getattr(self.s2_responder, "last_llm_errors", []))
-                except Exception as exc:
-                    llm_errors.append({"stage": "disambiguation_reply", "error": f"{type(exc).__name__}: {exc}"})
-                    if lang == "en":
-                        opts = "\n".join(
-                            f"• {c.name_en} ({c.price_jod:.2f} JOD)" for c in cands_for_reply[:4]
-                        )
-                        reply = f"Which option would you like and in what quantity?\n{opts}".strip()
-                    else:
-                        opts = "\n".join(
-                            f"• {c.name_ar} ({c.price_jod:.2f} د.أ)" for c in cands_for_reply[:4]
-                        )
-                        reply = f"أي نوع بتحب تختار وكم الكمية؟\n{opts}".strip()
+            if turn_allergy or merged_draft.allergy_flag:
+                extra_notes.append(
+                    "We'll forward your allergy note to the bakery owner for manual safety review (we cannot guarantee allergen-free prep)."
+                    if lang == "en"
+                    else "ملاحظة: رح نرفع تنبيه الحساسية لصاحب المخبز للمراجعة اليدوية قبل التأكيد (بدون ضمان خلو تام من الآثار)."
+                )
+            extra_ctx = "\n".join(extra_notes).strip()
 
-                reply, repeated_guarded = self._apply_anti_repetition_guard(
-                    candidate_reply=reply,
-                    prior_draft=prior_draft,
-                    merged_draft=merged_draft,
-                    raw_text=raw_text,
-                    user_gave_new_info=user_gave_new_info,
-                    missing_slots=["item_disambiguation"],
-                    zone_fee_jod=resolved_zone.fee_jod if resolved_zone else None,
-                    chat_history=chat_history,
+            # Compute read-only deterministic quote when all required slots are filled
+            quote_pricing: PricingBreakdown | None = None
+            quote_oven_slot: OvenSlotCheckResult | None = None
+            current_summary_hash: str | None = None
+            if (
+                has_order_goal
+                and not missing_slots
+                and not merged_draft.rejected_zone_query
+                and merged_lines
+                and not true_unmatched
+            ):
+                quote_pricing = PricingEngine.calculate(
+                    merged_lines, merged_delivery_mode, resolved_zone
                 )
-                draft_update["awaiting_slot"] = "item_disambiguation"
-                draft_update["last_bot_reply"] = reply
-                draft_update["last_bot_reply_hash"] = compute_reply_hash(reply)
-                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
-                return {
-                    "active_plan_id": plan.plan_id,
-                    "agent_plan": plan.model_dump(),
-                    "planner_mode": self.last_planner_mode,
-                    "active_phases": active_phases,
-                    "extraction_result": merged_extraction.model_dump(),
-                    "pending_clarification_state": merged_extraction.model_dump(),
-                    "order_draft": self._emit_draft_update(
-                        state, prior_draft, draft_update
-                    ),
-                    "matched_lines": [],
-                    "delivery_zone": resolved_zone.model_dump() if resolved_zone else None,
-                    "clarification_needed": True,
-                    "execution_path": "ORDER_SLOT_FILL",
-                    "customer_reply": reply,
-                    "existing_order": existing_order,
-                    "whatsapp_dispatches": dispatches,
-                    "audit_hashes": audit_hashes,
-                    "chat_history": [{"role": "assistant", "text": reply}],
-                    "trace_events": [
+                quote_oven_slot = self.scheduler.evaluate_slot(
+                    lines=merged_lines,
+                    catalog_lookup={c.item_id: c for c in self.menu_matcher.catalog},
+                    date_raw=merged_draft.requested_date_raw,
+                    time_raw=merged_draft.requested_time_raw,
+                    existing_bookings=await self.gateway.list_oven_bookings(),
+                )
+                if not quote_oven_slot.available and not quote_oven_slot.suggested_slots:
+                    ns_q = await self.tool_registry.invoke(
+                        "nearest_slots",
                         {
-                            "step": "agent_plan_execute",
-                            "plan_id": plan.plan_id,
-                            "ambiguous_query": merged_draft.ambiguous_item_query,
-                            "candidates": [c.item_id for c in cands_for_reply[:4]],
-                            "anti_repetition_triggered": repeated_guarded,
-                            "llm_errors": llm_errors,
-                        }
-                    ],
-                }
-
-            # Case 2: Ordered 1-2 slot pacing until OrderDraft has all required slots
-            if has_order_goal and missing_slots:
-                item_prices = {line.item_id: line.unit_price_jod for line in merged_lines}
-                needs_name_hint = not bool(
-                    merged_draft.customer_name
-                    or (state.get("customer_name") not in (None, "", "عميل", "ضيف"))
+                            "lines": [m.model_dump() for m in merged_lines],
+                            "date_raw": merged_draft.requested_date_raw,
+                            "time_raw": merged_draft.requested_time_raw,
+                        },
+                    )
+                    quote_oven_slot = quote_oven_slot.model_copy(
+                        update={"suggested_slots": ns_q.get("suggested_slots", [])}
+                    )
+                if not merged_draft.requested_datetime:
+                    draft_update["requested_datetime"] = quote_oven_slot.requested_slot_start
+                    merged_draft = merged_draft.model_copy(
+                        update={"requested_datetime": quote_oven_slot.requested_slot_start}
+                    )
+                current_summary_hash = compute_order_summary_hash(
+                    merged_draft,
+                    quote_pricing,
+                    resolved_slot_start=quote_oven_slot.requested_slot_start,
                 )
-                extra_notes: list[str] = list(inquiry_lines)
-                if extraction.injection_detected or extraction.discount_request_ignored:
-                    extra_notes.append(
-                        "Catalog prices are fixed — manual discounts cannot be applied."
-                        if lang == "en"
-                        else "ملاحظة: الأسعار ثابتة حسب المنيو ولا يمكن تطبيق خصومات يدوية."
-                    )
-                if turn_allergy:
-                    extra_notes.append(
-                        "We'll forward your allergy note to the bakery owner for manual safety review (we cannot guarantee allergen-free prep)."
-                        if lang == "en"
-                        else "ملاحظة: رح نرفع تنبيه الحساسية لصاحب المخبز للمراجعة اليدوية قبل التأكيد (بدون ضمان خلو تام من الآثار)."
-                    )
-                extra_ctx = "\n".join(extra_notes).strip()
 
-                try:
-                    slot_reply = await asyncio.to_thread(
-                        self.s2_responder.format_slot_pacing_reply,
-                        raw_customer_text=raw_text,
+            if has_order_goal and not true_unmatched:
+                gate_decision = evaluate_slot_gate(
+                    draft=merged_draft,
+                    supported_zones=self.menu_matcher.zones,
+                    lang=lang,
+                    current_summary_hash=current_summary_hash,
+                    ambiguous_candidates=ambig_candidates,
+                )
+                trace_events.append(
+                    {
+                        "step": "slot_gate",
+                        "action": gate_decision.action,
+                        "target_slot": gate_decision.target_slot,
+                        "missing_slots": gate_decision.missing_slots,
+                        "ask_count": gate_decision.ask_count,
+                        "rejected_zone_query": gate_decision.rejected_zone_query,
+                        "summary_hash": gate_decision.summary_hash,
+                    }
+                )
+
+                if gate_decision.action in {"UNSUPPORTED_ZONE", "ASK_SLOT"}:
+                    item_prices = {line.item_id: line.unit_price_jod for line in merged_lines}
+                    slot_reply = self.s2_responder.format_gate_reply(
+                        decision=gate_decision,
                         draft=merged_draft,
-                        missing_slots=missing_slots,
                         zone_fee_jod=resolved_zone.fee_jod if resolved_zone else None,
                         item_prices=item_prices,
-                        needs_name_hint=needs_name_hint,
                         extra_context=extra_ctx,
-                        chat_history=chat_history,
+                        include_ack=bool(user_gave_new_info),
                     )
-                    llm_errors.extend(getattr(self.s2_responder, "last_llm_errors", []))
-                except Exception as exc:
-                    llm_errors.append({"stage": "slot_pacing_reply", "error": f"{type(exc).__name__}: {exc}"})
-                    ack = self.s2_responder._acknowledge_captured_summary(
-                        merged_draft,
+                    grounded_slot = self._grounded_reply(slot_reply, gate_decision.message, plan.plan_id)
+                    reply, repeated_guarded = self._apply_anti_repetition_guard(
+                        candidate_reply=grounded_slot,
+                        prior_draft=prior_draft,
+                        merged_draft=merged_draft,
+                        raw_text=raw_text,
+                        user_gave_new_info=user_gave_new_info,
+                        missing_slots=gate_decision.missing_slots,
                         zone_fee_jod=resolved_zone.fee_jod if resolved_zone else None,
                         item_prices=item_prices,
-                        lang=lang,
+                        chat_history=chat_history,
+                        gate_decision=gate_decision,
+                        supported_zones=self.menu_matcher.zones,
+                        ambiguous_candidates=ambig_candidates,
                     )
-                    q_part = self.s2_responder._format_missing_slots_prompt(
-                        missing_slots, lang=lang, needs_name_hint=needs_name_hint
+                    if gate_decision.target_slot:
+                        draft_update["awaiting_slot"] = gate_decision.target_slot
+                        draft_update["record_asked_slot"] = gate_decision.target_slot
+                    draft_update["last_bot_reply"] = reply
+                    draft_update["last_bot_reply_hash"] = compute_reply_hash(reply)
+                    dispatches = await self._maybe_send_whatsapp_reply(state, reply)
+                    zone_out = (
+                        unavailable_zone_obj.model_dump()
+                        if unavailable_zone_obj is not None
+                        else (resolved_zone.model_dump() if resolved_zone else None)
                     )
-                    slot_reply = f"{ack}\n{q_part}".strip() if ack else q_part
+                    return {
+                        "active_plan_id": plan.plan_id,
+                        "agent_plan": self._select_persisted_plan(state, plan),
+                        "planner_mode": self.last_planner_mode,
+                        "active_phases": active_phases,
+                        "extraction_result": merged_extraction.model_dump(),
+                        "pending_clarification_state": merged_extraction.model_dump(),
+                        "order_draft": self._emit_draft_update(
+                            state, prior_draft, draft_update
+                        ),
+                        "matched_lines": [line.model_dump() for line in merged_lines],
+                        "unmatched_queries": true_unmatched,
+                        "delivery_zone": zone_out,
+                        "clarification_needed": True,
+                        "execution_path": "ORDER_SLOT_FILL",
+                        "customer_reply": reply,
+                        "existing_order": existing_order,
+                        "whatsapp_dispatches": dispatches,
+                        "audit_hashes": audit_hashes,
+                        "chat_history": [{"role": "assistant", "text": reply}],
+                        "trace_events": [
+                            *trace_events,
+                            {
+                                "step": "agent_plan_execute",
+                                "plan_id": plan.plan_id,
+                                "gate_action": gate_decision.action,
+                                "target_slot": gate_decision.target_slot,
+                                "missing_slots": gate_decision.missing_slots,
+                                "clarification_requested": True,
+                                "anti_repetition_triggered": repeated_guarded,
+                                "llm_errors": llm_errors,
+                            },
+                        ],
+                    }
 
-                grounded_slot = self._grounded_reply(slot_reply, slot_reply, plan.plan_id)
-                reply, repeated_guarded = self._apply_anti_repetition_guard(
-                    candidate_reply=grounded_slot,
-                    prior_draft=prior_draft,
-                    merged_draft=merged_draft,
-                    raw_text=raw_text,
-                    user_gave_new_info=user_gave_new_info,
-                    missing_slots=missing_slots,
-                    zone_fee_jod=resolved_zone.fee_jod if resolved_zone else None,
-                    item_prices=item_prices,
-                    needs_name_hint=needs_name_hint,
-                    chat_history=chat_history,
-                )
-                next_awaiting = missing_slots[0]
-                if next_awaiting in {
-                    "items",
-                    "item_disambiguation",
-                    "quantity",
-                    "fulfillment_method",
-                    "delivery_zone",
-                    "delivery_address",
-                    "requested_datetime",
-                    "customer_name",
-                }:
-                    draft_update["awaiting_slot"] = next_awaiting
-                draft_update["last_bot_reply"] = reply
-                draft_update["last_bot_reply_hash"] = compute_reply_hash(reply)
-                dispatches = await self._maybe_send_whatsapp_reply(state, reply)
-                return {
-                    "active_plan_id": plan.plan_id,
-                    "agent_plan": plan.model_dump(),
-                    "planner_mode": self.last_planner_mode,
-                    "active_phases": active_phases,
-                    "extraction_result": merged_extraction.model_dump(),
-                    "pending_clarification_state": merged_extraction.model_dump(),
-                    "order_draft": self._emit_draft_update(
-                        state, prior_draft, draft_update
-                    ),
-                    "matched_lines": [line.model_dump() for line in merged_lines],
-                    "unmatched_queries": true_unmatched,
-                    "delivery_zone": resolved_zone.model_dump() if resolved_zone else None,
-                    "clarification_needed": True,
-                    "execution_path": "ORDER_SLOT_FILL",
-                    "customer_reply": reply,
-                    "existing_order": existing_order,
-                    "whatsapp_dispatches": dispatches,
-                    "audit_hashes": audit_hashes,
-                    "chat_history": [{"role": "assistant", "text": reply}],
-                    "trace_events": [
+                if (
+                    gate_decision.action == "NEEDS_CUSTOMER_CONFIRMATION"
+                    and quote_pricing is not None
+                    and quote_oven_slot is not None
+                    and current_summary_hash is not None
+                ):
+                    # Record deterministic read-only quote facts for B6 numeric grounding
+                    quote_fact_rows: list[dict[str, Any]] = [
                         {
-                            "step": "agent_plan_execute",
+                            "thread_id": thread_id,
                             "plan_id": plan.plan_id,
-                            "missing_slots": missing_slots,
-                            "clarification_requested": True,
-                            "anti_repetition_triggered": repeated_guarded,
-                            "llm_errors": llm_errors,
+                            "fact_key": fk,
+                            "value": val,
+                            "tool_name": "price_order",
+                            "args_hash": a_hash_slot,
                         }
-                    ],
-                }
+                        for fk, val in (
+                            ("subtotal_jod", quote_pricing.subtotal_jod),
+                            ("delivery_fee_jod", quote_pricing.delivery_fee_jod),
+                            ("total_jod", quote_pricing.total_jod),
+                            ("deposit_required_jod", quote_pricing.deposit_required_jod),
+                            ("remaining_on_delivery_jod", quote_pricing.remaining_on_delivery_jod),
+                            ("discount_applied_jod", quote_pricing.discount_applied_jod),
+                        )
+                    ]
+                    quote_fact_rows.append(
+                        {
+                            "thread_id": thread_id,
+                            "plan_id": plan.plan_id,
+                            "fact_key": "oven_slot_start",
+                            "value": quote_oven_slot.requested_slot_start,
+                            "tool_name": "find_oven_slots",
+                            "args_hash": a_hash_slot,
+                        }
+                    )
+                    if not quote_oven_slot.available and quote_oven_slot.suggested_slots:
+                        quote_fact_rows.append(
+                            {
+                                "thread_id": thread_id,
+                                "plan_id": plan.plan_id,
+                                "fact_key": "oven_suggested_slots",
+                                "value": {
+                                    "suggested_slots": quote_oven_slot.suggested_slots,
+                                    "conflict_reason": quote_oven_slot.conflict_reason,
+                                },
+                                "tool_name": "nearest_slots",
+                                "args_hash": a_hash_slot,
+                            }
+                        )
+                    self.ledger.record_facts_batch(quote_fact_rows)
+
+                    already_echoed = prior_draft.last_echoed_summary_hash == current_summary_hash
+                    same_run_already_sent = any(
+                        r.event_type == "customer_echo_summary_sent"
+                        and r.run_id == run_id
+                        and r.payload.get("summary_hash") == current_summary_hash
+                        for r in self.ledger.get_thread_records(thread_id)
+                    )
+
+                    if same_run_already_sent:
+                        echo_reply = ""
+                        draft_update["summary_hash"] = current_summary_hash
+                        draft_update["last_echoed_summary_hash"] = current_summary_hash
+                        draft_update["customer_confirmed"] = False
+                        draft_update["awaiting_slot"] = "customer_confirmation"
+                        dispatches = list(state.get("whatsapp_dispatches") or [])
+                        trace_events.append(
+                            {
+                                "step": "customer_echo_summary",
+                                "summary_hash": current_summary_hash,
+                                "echo_summary_suppressed_replay": True,
+                            }
+                        )
+                    elif already_echoed:
+                        echo_reply = render_confirmation_reprompt(lang)
+                        draft_update["summary_hash"] = current_summary_hash
+                        draft_update["customer_confirmed"] = False
+                        draft_update["awaiting_slot"] = "customer_confirmation"
+                        draft_update["record_asked_slot"] = "customer_confirmation"
+                        draft_update["last_bot_reply"] = echo_reply
+                        draft_update["last_bot_reply_hash"] = compute_reply_hash(echo_reply)
+                        dispatches = await self._maybe_send_whatsapp_reply(state, echo_reply)
+                    else:
+                        echo_raw = render_customer_echo_summary(
+                            merged_draft,
+                            merged_lines,
+                            quote_pricing,
+                            lang=lang,
+                            oven_slot=quote_oven_slot,
+                            zone=resolved_zone,
+                            extra_notes=extra_notes,
+                        )
+                        echo_reply = self._grounded_reply(echo_raw, echo_raw, plan.plan_id)
+                        echo_rec = self.ledger.append(
+                            thread_id=thread_id,
+                            run_id=run_id,
+                            event_type="customer_echo_summary_sent",
+                            actor="slot_gate",
+                            payload={
+                                "summary_hash": current_summary_hash,
+                                "total_jod": quote_pricing.total_jod,
+                                "deposit_jod": quote_pricing.deposit_required_jod,
+                            },
+                        )
+                        audit_hashes.append(echo_rec.entry_hash)
+                        draft_update["summary_hash"] = current_summary_hash
+                        draft_update["last_echoed_summary_hash"] = current_summary_hash
+                        draft_update["customer_confirmed"] = False
+                        draft_update["awaiting_slot"] = "customer_confirmation"
+                        draft_update["record_asked_slot"] = "customer_confirmation"
+                        draft_update["last_bot_reply"] = echo_reply
+                        draft_update["last_bot_reply_hash"] = compute_reply_hash(echo_reply)
+                        dispatches = await self._maybe_send_whatsapp_reply(state, echo_reply)
+                        trace_events.append(
+                            {
+                                "step": "customer_echo_summary",
+                                "summary_hash": current_summary_hash,
+                                "total_jod": quote_pricing.total_jod,
+                                "echo_summary_suppressed_replay": False,
+                            }
+                        )
+
+                    return {
+                        "active_plan_id": plan.plan_id,
+                        "agent_plan": self._select_persisted_plan(state, plan),
+                        "planner_mode": self.last_planner_mode,
+                        "active_phases": active_phases,
+                        "extraction_result": merged_extraction.model_dump(),
+                        "pending_clarification_state": merged_extraction.model_dump(),
+                        "order_draft": self._emit_draft_update(
+                            state, prior_draft, draft_update
+                        ),
+                        "matched_lines": [line.model_dump() for line in merged_lines],
+                        "unmatched_queries": true_unmatched,
+                        "delivery_zone": resolved_zone.model_dump() if resolved_zone else None,
+                        "pricing": quote_pricing.model_dump(),
+                        "oven_slot": quote_oven_slot.model_dump(),
+                        "clarification_needed": True,
+                        "execution_path": "ORDER_CUSTOMER_CONFIRM",
+                        "customer_reply": echo_reply,
+                        "existing_order": existing_order,
+                        "whatsapp_dispatches": dispatches,
+                        "audit_hashes": audit_hashes,
+                        "chat_history": (
+                            [{"role": "assistant", "text": echo_reply}] if echo_reply else []
+                        ),
+                        "trace_events": trace_events,
+                    }
 
             matched_lines = merged_lines
             unmatched = true_unmatched
@@ -1972,7 +2197,7 @@ class MicroCraftNodes:
                 dispatches = await self._maybe_send_whatsapp_reply(state, critic_msg)
                 return {
                     "active_plan_id": plan.plan_id,
-                    "agent_plan": plan.model_dump(),
+                    "agent_plan": self._select_persisted_plan(state, plan),
                     "planner_mode": self.last_planner_mode,
                     "active_phases": active_phases,
                     "extraction_result": extraction.model_dump(),
@@ -2087,7 +2312,8 @@ class MicroCraftNodes:
                 )
 
             verified_existing_order_id: str | None = None
-            if extraction.target_order_id or has_cancel_goal:
+            has_cancel_effective = has_cancel_goal or merged_draft.cancel_requested
+            if extraction.target_order_id or has_cancel_effective:
                 owner_last = existing_order or await self.gateway.read_customer_last_order(customer_phone)
                 if owner_last and (
                     not extraction.target_order_id
@@ -2153,7 +2379,7 @@ class MicroCraftNodes:
                 else f"نقص في {len(inv_check.shortages)} مكونات ⚠️"
             )
             cancel_section = ""
-            if has_cancel_goal:
+            if has_cancel_effective:
                 cancel_section = (
                     f"\n🔄 طلب إلغاء مرفق: {verified_existing_order_id or 'لا يوجد طلب مسجل سابقاً'}"
                 )
@@ -2270,12 +2496,11 @@ class MicroCraftNodes:
             )
 
             draft_update["requested_datetime"] = oven_slot.requested_slot_start
-            draft_update["awaiting_slot"] = None
-            draft_update["clear_awaiting_slot"] = True
+            draft_update["awaiting_slot"] = "ready_for_hitl"
 
             return {
                 "active_plan_id": plan.plan_id,
-                "agent_plan": plan.model_dump(),
+                "agent_plan": self._select_persisted_plan(state, plan),
                 "evidence_bundle": evidence_bundle,
                 "planner_mode": self.last_planner_mode,
                 "active_phases": active_phases,

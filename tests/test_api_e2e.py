@@ -84,8 +84,22 @@ def test_fastapi_e2e_console_audio_hitl_and_pdf_download(tmp_path: Path) -> None
             },
         )
         assert t2.status_code == 200
-        assert t2.json()["interrupted"] is True
+        assert t2.json()["interrupted"] is False
+        assert t2.json()["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
         assert t2.json()["pricing"]["total_jod"] == 35.5
+
+        t3 = client.post(
+            "/api/console/message",
+            json={
+                "thread_id": "e2e-ord-1",
+                "customer_phone": "0790000031",
+                "customer_name": "أم لين",
+                "text": "تأكيد",
+            },
+        )
+        assert t3.status_code == 200
+        assert t3.json()["interrupted"] is True
+        assert t3.json()["pricing"]["total_jod"] == 35.5
 
         pending = client.get("/api/hitl/pending").json()
         assert any(p["thread_id"] == "e2e-ord-1" for p in pending)
@@ -168,7 +182,35 @@ def test_whatsapp_webhook_verification_and_interactive_resume(tmp_path: Path) ->
             },
         )
         assert wa_order.status_code == 200
-        first_res = wa_order.json()["results"][0]
+        echo_res = wa_order.json()["results"][0]
+        assert echo_res["interrupted"] is False
+        assert echo_res["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
+
+        wa_confirm = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "contacts": [{"wa_id": "962790000040", "profile": {"name": "يزن"}}],
+                                    "messages": [
+                                        {
+                                            "from": "962790000040",
+                                            "type": "text",
+                                            "text": {"body": "تأكيد"},
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        )
+        assert wa_confirm.status_code == 200
+        first_res = wa_confirm.json()["results"][0]
         assert first_res["interrupted"] is True
         run_id = first_res["run_id"]
 
@@ -297,6 +339,31 @@ def test_whatsapp_webhook_dedup_ogg_audio_and_clarification_dispatch(tmp_path: P
         assert len(outbox) >= 1
 
         # 3. Interactive edit button notifies owner cleanly
+        wa_ord_echo = client.post(
+            "/webhook/whatsapp",
+            json={
+                "entry": [
+                    {
+                        "changes": [
+                            {
+                                "value": {
+                                    "contacts": [{"wa_id": "962790000043", "profile": {"name": "فارس"}}],
+                                    "messages": [
+                                        {
+                                            "id": "wamid.EDITORD001",
+                                            "from": "962790000043",
+                                            "type": "text",
+                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل على طبربور شارع 10 عمارة 5"},
+                                        }
+                                    ],
+                                }
+                            }
+                        ]
+                    }
+                ]
+            },
+        ).json()["results"][0]
+        assert wa_ord_echo["interrupted"] is False
         wa_ord = client.post(
             "/webhook/whatsapp",
             json={
@@ -305,14 +372,15 @@ def test_whatsapp_webhook_dedup_ogg_audio_and_clarification_dispatch(tmp_path: P
                         "changes": [
                             {
                                 "value": {
+                                    "contacts": [{"wa_id": "962790000043", "profile": {"name": "فارس"}}],
                                     "messages": [
                                         {
-                                            "id": "wamid.EDITORD001",
+                                            "id": "wamid.EDITORD002",
                                             "from": "962790000043",
                                             "type": "text",
-                                            "text": {"body": "بدي صينية كنافة لبكرا العصر توصيل على طبربور شارع 10 عمارة 5"},
+                                            "text": {"body": "تأكيد"},
                                         }
-                                    ]
+                                    ],
                                 }
                             }
                         ]
@@ -320,6 +388,7 @@ def test_whatsapp_webhook_dedup_ogg_audio_and_clarification_dispatch(tmp_path: P
                 ]
             },
         ).json()["results"][0]
+        assert wa_ord["interrupted"] is True
         edit_click = client.post(
             "/webhook/whatsapp",
             json={

@@ -25,15 +25,24 @@ async def test_hitl_survives_process_restart_and_prevents_duplicate_cards(tmp_pa
     thread_id = "restart-thread-001"
     run_id = "run-idempotent-001"
 
-    # Engine 1 starts order -> hits interrupt() at await_owner_decision
+    # Engine 1 starts order -> echoes summary -> confirms -> hits interrupt() at await_owner_decision
     engine1 = MicroCraftWorkflowEngine(settings)
     await engine1.startup()
+    echo1 = await engine1.process_message(
+        thread_id=thread_id,
+        customer_phone="0790000020",
+        customer_name="عمر حداد",
+        text="بدي كيكة شوكو لعشرين نفر لبكرا العصر توصيل على عبدون شارع 10 عمارة 5 بدون كتابة",
+        channel="whatsapp",
+    )
+    assert echo1["interrupted"] is False
+    assert echo1["execution_path"] == "ORDER_CUSTOMER_CONFIRM"
     res1 = await engine1.process_message(
         thread_id=thread_id,
         run_id=run_id,
         customer_phone="0790000020",
         customer_name="عمر حداد",
-        text="بدي كيكة شوكو لعشرين نفر لبكرا العصر توصيل على عبدون شارع 10 عمارة 5",
+        text="تأكيد",
         channel="whatsapp",
     )
     assert res1["interrupted"] is True

@@ -97,11 +97,20 @@ async def test_deposit_followup_2h_delay_hitl_and_approval(tmp_path: Path) -> No
     engine = MicroCraftWorkflowEngine(settings)
     await engine.startup()
     try:
-        res = await engine.process_message(
+        echo = await engine.process_message(
             thread_id="fu-order-1",
             customer_phone="0790000010",
             customer_name="أم لين",
             text="بدي ٢ صينية كنافة ناعمة بكرا ٥ العصر استلام من المطبخ",
+            channel="telegram",
+            chat_id="cust-chat-101",
+        )
+        assert echo["interrupted"] is False
+        res = await engine.process_message(
+            thread_id="fu-order-1",
+            customer_phone="0790000010",
+            customer_name="أم لين",
+            text="تأكيد",
             channel="telegram",
             chat_id="cust-chat-101",
         )
@@ -160,11 +169,18 @@ async def test_low_stock_trigger_on_bom_deduction_drafts_hitl_card(tmp_path: Pat
                 "UPDATE inventory_stock SET available_qty = 5.2 WHERE ingredient_id = 'ING-03'"
             )
 
-        order_turn = await engine.process_message(
+        echo_turn = await engine.process_message(
             thread_id="lowstock-ord-1",
             customer_phone="0790000010",
             customer_name="أم لين",
             text="بدي ٢ صينية كنافة ناعمة بكرا ٥ العصر استلام من المطبخ",
+        )
+        assert echo_turn["interrupted"] is False
+        order_turn = await engine.process_message(
+            thread_id="lowstock-ord-1",
+            customer_phone="0790000010",
+            customer_name="أم لين",
+            text="تأكيد",
         )
         assert order_turn["interrupted"] is True
 

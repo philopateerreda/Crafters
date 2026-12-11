@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from typing import Annotated, Any, TypedDict
+
+from contracts.schemas import CAKE_INSCRIPTION_NONE, is_valid_customer_name
 
 CHAT_HISTORY_LIMIT = 20
 TRACE_EVENTS_LIMIT = 50
@@ -30,23 +33,55 @@ _ORDER_DRAFT_DEFAULTS: dict[str, Any] = {
     "ambiguous_candidates": [],
     "fulfillment_method": None,
     "delivery_zone": None,
+    "zone_id": None,
     "delivery_zone_id": None,
+    "delivery_fee_jod": 0.0,
     "delivery_address": None,
+    "rejected_zone_query": None,
     "requested_datetime": None,
     "requested_date_raw": None,
     "requested_time_raw": None,
     "customer_name": None,
     "customer_phone": None,
+    "cake_inscription": None,
     "allergy_flag": False,
     "allergy_notes": None,
     "allergy_triggers": [],
     "injection_detected": False,
     "discount_request_ignored": False,
+    "cancel_requested": False,
     "awaiting_slot": None,
     "last_bot_reply_hash": None,
     "last_bot_reply": None,
     "quantity_explicit": True,
+    "customer_confirmed": False,
+    "summary_hash": None,
+    "last_echoed_summary_hash": None,
+    "asked_slots": [],
+    "slot_ask_counts": {},
 }
+
+
+def _order_signature(draft: dict[str, Any]) -> str:
+    """Canonical digest of order-affecting fields for confirmation invalidation."""
+    payload = {
+        "items": draft.get("items") or [],
+        "fulfillment_method": draft.get("fulfillment_method"),
+        "delivery_zone": draft.get("delivery_zone"),
+        "zone_id": draft.get("zone_id") or draft.get("delivery_zone_id"),
+        "delivery_fee_jod": float(draft.get("delivery_fee_jod") or 0.0),
+        "delivery_address": draft.get("delivery_address"),
+        "requested_datetime": draft.get("requested_datetime"),
+        "requested_date_raw": draft.get("requested_date_raw"),
+        "requested_time_raw": draft.get("requested_time_raw"),
+        "customer_name": draft.get("customer_name"),
+        "cake_inscription": draft.get("cake_inscription"),
+        "allergy_flag": bool(draft.get("allergy_flag")),
+        "allergy_notes": draft.get("allergy_notes"),
+        "allergy_triggers": draft.get("allergy_triggers") or [],
+        "quantity_explicit": bool(draft.get("quantity_explicit", True)),
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
 
 def merge_order_draft(
@@ -59,11 +94,11 @@ def merge_order_draft(
     - `right is None`: preserves `left` untouched.
     - `right.get("reset_draft")`: clears the draft to `None`.
     - Non-null fields from `right` merge into `left`; `None` NEVER overwrites existing values.
-    - Switching `fulfillment_method` to `"pickup"` clears `delivery_zone`, `delivery_zone_id`,
-      and `delivery_address`.
+    - Switching `fulfillment_method` to `"pickup"` clears `delivery_zone`, `zone_id`,
+      `delivery_zone_id`, `delivery_address`, `delivery_fee_jod`, and `rejected_zone_query`.
     - `allergy_flag` is sticky `True` once triggered anywhere in the thread.
-    - Confirmed `items` merge by `sku` (updating targeted item/quantity on self-correction) or
-      replace cleanly when `replace_items=True`.
+    - Any mutation to order-affecting fields resets `customer_confirmed = False` and
+      invalidates `summary_hash`.
     """
     if right is None:
         return left
@@ -71,20 +106,53 @@ def merge_order_draft(
         return None
 
     base: dict[str, Any] = {**_ORDER_DRAFT_DEFAULTS, **(left or {})}
+    if base.get("zone_id") and not base.get("delivery_zone_id"):
+        base["delivery_zone_id"] = base["zone_id"]
+    elif base.get("delivery_zone_id") and not base.get("zone_id"):
+        base["zone_id"] = base["delivery_zone_id"]
 
-    # 1. Fulfillment method & delivery fields (pickup explicitly clears zone + address)
+    before_sig = _order_signature(base)
+    left_summary_hash = base.get("summary_hash")
+
+    # 1. Fulfillment method & delivery fields (pickup explicitly clears zone + address + fee)
     new_method = right.get("fulfillment_method")
     if new_method in {"delivery", "pickup"}:
         base["fulfillment_method"] = new_method
     if base.get("fulfillment_method") == "pickup":
         base["delivery_zone"] = None
+        base["zone_id"] = None
         base["delivery_zone_id"] = None
         base["delivery_address"] = None
+        base["delivery_fee_jod"] = 0.0
+        base["rejected_zone_query"] = None
     else:
-        for field in ("delivery_zone", "delivery_zone_id", "delivery_address"):
+        for field in ("delivery_zone", "zone_id", "delivery_zone_id", "delivery_address"):
             val = right.get(field)
             if val is not None and str(val).strip() != "":
                 base[field] = val
+        if right.get("zone_id") and str(right["zone_id"]).strip():
+            base["delivery_zone_id"] = right["zone_id"]
+        elif right.get("delivery_zone_id") and str(right["delivery_zone_id"]).strip():
+            base["zone_id"] = right["delivery_zone_id"]
+
+        if "delivery_fee_jod" in right and right["delivery_fee_jod"] is not None:
+            has_zone_update = bool(
+                (right.get("delivery_zone") and str(right["delivery_zone"]).strip())
+                or (right.get("zone_id") and str(right["zone_id"]).strip())
+                or (right.get("delivery_zone_id") and str(right["delivery_zone_id"]).strip())
+            )
+            fee_val = float(right["delivery_fee_jod"])
+            if has_zone_update or fee_val > 0.0:
+                base["delivery_fee_jod"] = fee_val
+
+        if right.get("clear_rejected_zone_query") or (
+            right.get("delivery_zone")
+            and str(right["delivery_zone"]).strip()
+            and not right.get("rejected_zone_query")
+        ):
+            base["rejected_zone_query"] = None
+        elif right.get("rejected_zone_query") and str(right["rejected_zone_query"]).strip():
+            base["rejected_zone_query"] = str(right["rejected_zone_query"]).strip()
 
     # 2. Items & ambiguous item tracking
     if right.get("clear_items"):
@@ -121,17 +189,48 @@ def merge_order_draft(
 
     if right.get("clear_awaiting_slot"):
         base["awaiting_slot"] = None
+    if right.get("clear_requested_datetime"):
+        base["requested_datetime"] = None
 
-    # 3. Non-null scalar fields (None never overwrites collected slots)
+    # 3. Cake inscription (sync with custom cake items)
+    if right.get("cake_inscription") is not None and str(right["cake_inscription"]).strip() != "":
+        base["cake_inscription"] = str(right["cake_inscription"]).strip()
+    elif not base.get("cake_inscription"):
+        for it in base.get("items") or []:
+            ci = str(it.get("custom_inscription") or "").strip()
+            if ci:
+                base["cake_inscription"] = ci
+                break
+    if base.get("cake_inscription"):
+        synced_items: list[dict[str, Any]] = []
+        for it in base.get("items") or []:
+            item_copy = dict(it)
+            sku_upper = str(item_copy.get("sku") or "").upper()
+            if item_copy.get("is_custom_cake") or sku_upper.startswith("CAKE-"):
+                item_copy["custom_inscription"] = (
+                    None
+                    if base["cake_inscription"] == CAKE_INSCRIPTION_NONE
+                    else base["cake_inscription"]
+                )
+            synced_items.append(item_copy)
+        base["items"] = synced_items
+
+    # 4. Non-null scalar fields (None never overwrites collected slots)
+    new_name = right.get("customer_name")
+    if new_name is not None and str(new_name).strip() != "":
+        cand_name = str(new_name).strip()
+        if is_valid_customer_name(cand_name) or not is_valid_customer_name(base.get("customer_name")):
+            base["customer_name"] = cand_name
+
     for field in (
         "requested_datetime",
         "requested_date_raw",
         "requested_time_raw",
-        "customer_name",
         "customer_phone",
         "awaiting_slot",
         "last_bot_reply_hash",
         "last_bot_reply",
+        "last_echoed_summary_hash",
     ):
         val = right.get(field)
         if val is not None and str(val).strip() != "":
@@ -140,7 +239,7 @@ def merge_order_draft(
     if "quantity_explicit" in right and right["quantity_explicit"] is not None:
         base["quantity_explicit"] = bool(right["quantity_explicit"])
 
-    # 4. Sticky allergy & security flags + merged notes/triggers
+    # 5. Sticky allergy, cancel & security flags + merged notes/triggers
     base["allergy_flag"] = bool(base.get("allergy_flag")) or bool(right.get("allergy_flag"))
     merged_triggers = list(
         dict.fromkeys([*(base.get("allergy_triggers") or []), *(right.get("allergy_triggers") or [])])
@@ -153,6 +252,9 @@ def merge_order_draft(
     base["discount_request_ignored"] = bool(base.get("discount_request_ignored")) or bool(
         right.get("discount_request_ignored")
     )
+    base["cancel_requested"] = bool(base.get("cancel_requested")) or bool(
+        right.get("cancel_requested")
+    )
     new_allergy_notes = right.get("allergy_notes")
     if new_allergy_notes is not None and str(new_allergy_notes).strip():
         old_notes = str(base.get("allergy_notes") or "").strip()
@@ -162,7 +264,56 @@ def merge_order_draft(
         elif cand_notes not in old_notes:
             base["allergy_notes"] = f"{old_notes}؛ {cand_notes}"
 
-    for cmd_key in ("clear_items", "replace_items", "clear_awaiting_slot", "reset_draft"):
+    # 6. Asked slots & ask counts (idempotent across LangGraph reducer passes)
+    counts: dict[str, int] = {
+        str(k): int(v) for k, v in (base.get("slot_ask_counts") or {}).items()
+    }
+    for k, v in (right.get("slot_ask_counts") or {}).items():
+        ks = str(k)
+        counts[ks] = max(counts.get(ks, 0), int(v))
+
+    asked = list(base.get("asked_slots") or [])
+    right_asked = right.get("asked_slots")
+    if isinstance(right_asked, list) and len(right_asked) > len(asked):
+        asked = list(right_asked)
+
+    rec_slot = right.get("record_asked_slot")
+    if rec_slot and str(rec_slot).strip():
+        s_key = str(rec_slot).strip()
+        asked = [*asked, s_key][-30:]
+        counts[s_key] = counts.get(s_key, 0) + 1
+
+    base["asked_slots"] = asked
+    base["slot_ask_counts"] = counts
+
+    # 7. Confirmation invalidation on order-affecting mutations
+    after_sig = _order_signature(base)
+    mutated = bool(left) and (after_sig != before_sig)
+    if mutated:
+        base["customer_confirmed"] = False
+        if right.get("summary_hash") and right.get("summary_hash") != left_summary_hash:
+            base["summary_hash"] = right["summary_hash"]
+        else:
+            base["summary_hash"] = None
+    else:
+        if "customer_confirmed" in right and right["customer_confirmed"] is not None:
+            base["customer_confirmed"] = bool(right["customer_confirmed"])
+        if right.get("clear_confirmation"):
+            base["customer_confirmed"] = False
+            base["summary_hash"] = None
+        if right.get("summary_hash"):
+            base["summary_hash"] = right["summary_hash"]
+
+    for cmd_key in (
+        "clear_items",
+        "replace_items",
+        "clear_awaiting_slot",
+        "clear_rejected_zone_query",
+        "clear_requested_datetime",
+        "clear_confirmation",
+        "record_asked_slot",
+        "reset_draft",
+    ):
         base.pop(cmd_key, None)
     return base
 

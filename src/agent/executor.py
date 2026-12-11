@@ -8,7 +8,7 @@ import inspect
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from contracts.mcp_contracts import (
     BookOvenSlotRequest,
@@ -226,6 +226,50 @@ def _resolve_step_refs(args: dict[str, Any], step_outputs: dict[str, Any]) -> di
     return resolved
 
 
+def _hydrate_implicit_step_args(
+    step: PlanStep,
+    args: dict[str, Any],
+    step_outputs: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministically backfill omitted `$step:` args from upstream step outputs."""
+    hydrated = dict(args)
+    dep_order = [sid for sid in step.depends_on if sid in step_outputs] + [
+        sid for sid in step_outputs if sid not in step.depends_on
+    ]
+    upstream_lines: list[Any] | None = None
+    upstream_zone_id: str | None = None
+    for sid in dep_order:
+        out = step_outputs.get(sid)
+        if not isinstance(out, dict):
+            continue
+        if upstream_lines is None and isinstance(out.get("matched_lines"), list):
+            upstream_lines = out["matched_lines"]
+        if upstream_zone_id is None and out.get("found") and isinstance(out.get("zone"), dict):
+            zid = out["zone"].get("zone_id")
+            if zid:
+                upstream_zone_id = str(zid)
+
+    if (
+        step.tool in {"price_order", "check_bom", "find_oven_slots", "nearest_slots"}
+        and hydrated.get("lines") is None
+    ):
+        hydrated["lines"] = list(upstream_lines) if upstream_lines is not None else []
+
+    if step.tool == "price_order":
+        if hydrated.get("zone_id") is None and upstream_zone_id:
+            hydrated["zone_id"] = upstream_zone_id
+        if not hydrated.get("delivery_mode"):
+            zid = hydrated.get("zone_id")
+            if zid == "PICKUP":
+                hydrated["delivery_mode"] = "pickup"
+            elif zid:
+                hydrated["delivery_mode"] = "delivery"
+            else:
+                hydrated["delivery_mode"] = "unknown"
+
+    return hydrated
+
+
 class PlanExecutor:
     """Trusted executor running validated Plans, GuardChains, skeleton, dry-run & verification."""
 
@@ -287,6 +331,7 @@ class PlanExecutor:
             for step in ready:
                 watchdog.record_step(1)
                 hydrated_args = _resolve_step_refs(step.args, step_outputs)
+                hydrated_args = _hydrate_implicit_step_args(step, hydrated_args, step_outputs)
                 ok, err = self.guard_chain.check(step.tool, hydrated_args, ctx)
                 if not ok:
                     self.broadcaster.emit(
@@ -312,7 +357,23 @@ class PlanExecutor:
             async def _run_prepared(
                 step: PlanStep, hydrated_args: dict[str, Any], a_hash: str
             ) -> tuple[str, Any]:
-                result = await self.registry.invoke(step.tool, hydrated_args)
+                try:
+                    result = await self.registry.invoke(step.tool, hydrated_args)
+                except ValidationError as exc:
+                    self.broadcaster.emit(
+                        event_type="tool_result",
+                        thread_id=thread_id,
+                        run_id=run_id,
+                        plan_id=plan.plan_id,
+                        model_id=plan.model_used,
+                        payload={
+                            "step_id": step.id,
+                            "tool": step.tool,
+                            "args_hash": a_hash,
+                            "skipped_validation_error": True,
+                        },
+                    )
+                    return step.id, {"skipped": True, "error": str(exc)}
                 self._record_step_facts(
                     thread_id=thread_id,
                     plan_id=plan.plan_id,

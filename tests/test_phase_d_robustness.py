@@ -111,11 +111,18 @@ async def test_d3_commit_time_slot_race_and_compensation(
     await engine.startup()
     try:
         # 1. Order 1 reserves a custom cake needing 3 oven units -> capacity fits cleanly (0+3 <= 4)
+        echo1 = await engine.process_message(
+            thread_id="race-ord-1",
+            customer_phone="0790000010",
+            customer_name="أم لين",
+            text="بدي كيكة شوكولاتة بكرا الساعة ٤ العصر استلام من المطبخ بدون كتابة",
+        )
+        assert echo1["interrupted"] is False
         turn1 = await engine.process_message(
             thread_id="race-ord-1",
             customer_phone="0790000010",
             customer_name="أم لين",
-            text="بدي كيكة شوكولاتة بكرا الساعة ٤ العصر استلام من المطبخ",
+            text="تأكيد",
         )
         assert turn1["interrupted"] is True
         slot_start = turn1["oven_slot"]["requested_slot_start"]
@@ -257,11 +264,18 @@ async def test_d7_crash_recovery_drill_process_restart_no_duplicates(tmp_path: P
     stock_before = await engine1.nodes.gateway.read_inventory()
     semolina_before = float(stock_before["ING-03"])
 
-    turn = await engine1.process_message(
+    echo = await engine1.process_message(
         thread_id=tid,
         customer_phone="0790000010",
         customer_name="أم لين",
         text="بدي ٢ صينية كنافة ناعمة بكرا الساعة ٥ العصر استلام من المطبخ",
+    )
+    assert echo["interrupted"] is False
+    turn = await engine1.process_message(
+        thread_id=tid,
+        customer_phone="0790000010",
+        customer_name="أم لين",
+        text="تأكيد",
         simulate_crash_after_effect="book_oven_slot",
     )
     assert turn["interrupted"] is True
