@@ -25,6 +25,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any]
+    extra_content: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -39,8 +40,33 @@ def _strip_think(text: str) -> str:
     return _THINK_RE.sub("", text or "").strip()
 
 
+def _prepare_messages(messages: list[dict[str, Any]], *, is_gemini: bool) -> list[dict[str, Any]]:
+    """Keep Gemini 3.x thought_signature extra_content for Gemini and strip it for other providers."""
+    prepared: list[dict[str, Any]] = []
+    for msg in messages:
+        tcs = msg.get("tool_calls")
+        if msg.get("role") != "assistant" or not isinstance(tcs, list):
+            prepared.append(msg)
+            continue
+        cleaned_tcs: list[dict[str, Any]] = []
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            item = dict(tc)
+            if is_gemini:
+                if not isinstance(item.get("extra_content"), dict):
+                    item["extra_content"] = {
+                        "google": {"thought_signature": "context_engineering_is_the_way_to_go"}
+                    }
+            else:
+                item.pop("extra_content", None)
+            cleaned_tcs.append(item)
+        prepared.append({**msg, "tool_calls": cleaned_tcs})
+    return prepared
+
+
 class LLMClient:
-    """Ordered live OpenAI-compatible client (Groq primary -> failover models; zero offline fallbacks)."""
+    """Ordered live OpenAI-compatible client (Gemini -> Groq -> Codiv failover; zero offline fallbacks)."""
 
     def __init__(
         self,
@@ -63,11 +89,14 @@ class LLMClient:
         temperature: float,
     ) -> ChatResponse:
         endpoint = f"{base_url}/chat/completions"
+        is_gemini = provider == "gemini" or "generativelanguage.googleapis.com" in base_url
         payload: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": _prepare_messages(messages, is_gemini=is_gemini),
             "temperature": temperature,
         }
+        if is_gemini and self.settings.gemini_reasoning_effort.strip():
+            payload["reasoning_effort"] = self.settings.gemini_reasoning_effort.strip()
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
@@ -134,11 +163,13 @@ class LLMClient:
                 if not isinstance(loaded, dict):
                     raise LLMError(f"{provider}:{model} tool args for {name} must be a JSON object")
                 args = loaded
+            raw_extra = tc.get("extra_content")
             parsed_calls.append(
                 ToolCall(
                     id=str(tc.get("id") or f"call_{idx}"),
                     name=name,
                     arguments=args,
+                    extra_content=raw_extra if isinstance(raw_extra, dict) else None,
                 )
             )
 
@@ -163,7 +194,7 @@ class LLMClient:
         targets = self.settings.resolved_llm_targets
         if not targets:
             raise LLMError(
-                "No LLM provider configured. Set GROQ_API_KEY (recommended) or "
+                "No LLM provider configured. Set GEMINI_API_KEY / GROQ_API_KEY or "
                 "LLM_BASE_URL/LLM_API_KEY/LLM_MODEL in .env."
             )
 

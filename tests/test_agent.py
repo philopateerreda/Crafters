@@ -423,6 +423,92 @@ async def test_live_model_failover_chain_and_exhaustion(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_gemini_thought_signature_roundtrip_and_cross_provider_strip(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        sqlite_db_path=str(tmp_path / "gem.db"),
+        invoice_output_dir=str(tmp_path / "inv"),
+        llm_primary_provider="gemini",
+        gemini_api_key="gem-test",
+        gemini_models="gemini-3.5-flash-lite",
+        gemini_reasoning_effort="low",
+        groq_api_key="gsk-test",
+        groq_models="qwen/qwen3.8-27b",
+    )
+    assert [(p, m) for p, _, _, m in settings.resolved_llm_targets] == [
+        ("gemini", "gemini-3.5-flash-lite"),
+        ("groq", "qwen/qwen3.8-27b"),
+    ]
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+    call_idx = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((str(request.url), body))
+        if call_idx == 1:
+            # Round 1 on Gemini returns tool_call with Google thought_signature extra_content
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gemini-3.5-flash-lite",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_gem_1",
+                                        "type": "function",
+                                        "extra_content": {"google": {"thought_signature": "sig-abc-123"}},
+                                        "function": {
+                                            "name": "check_delivery_zone",
+                                            "arguments": json.dumps({"area": "عبدون"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                },
+            )
+        if call_idx == 2:
+            # Round 2 hits Gemini first (must carry thought_signature), simulate 429 rate limit
+            return httpx.Response(429, json={"error": {"message": "quota exceeded"}})
+        # Round 2 fails over to Groq (must strip Gemini-specific extra_content!)
+        return httpx.Response(
+            200,
+            json={
+                "model": "qwen/qwen3.8-27b",
+                "choices": [{"message": {"content": "التوصيل لعبدون 3.50 دينار أردني."}}],
+            },
+        )
+
+    agent = MicroCraftAgent(settings, llm=LLMClient(settings, transport=httpx.MockTransport(handler)))
+    turn = await agent.handle_message(thread_id="t-gem", customer_ref="c-gem", text="كم التوصيل لعبدون؟")
+    assert turn.model_used == "groq:qwen/qwen3.8-27b"
+    assert "3.50" in turn.reply
+    assert len(captured) == 3
+
+    # Verify Gemini Round 1 included reasoning_effort
+    assert captured[0][1]["reasoning_effort"] == "low"
+
+    # Verify Gemini Round 2 preserved exact extra_content thought_signature
+    gem_r2_assistant = [m for m in captured[1][1]["messages"] if m.get("role") == "assistant"][0]
+    assert gem_r2_assistant["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "sig-abc-123"}
+    }
+
+    # Verify Groq Round 2 failover stripped extra_content and omitted reasoning_effort
+    groq_r2_body = captured[2][1]
+    assert "reasoning_effort" not in groq_r2_body
+    groq_r2_assistant = [m for m in groq_r2_body["messages"] if m.get("role") == "assistant"][0]
+    assert "extra_content" not in groq_r2_assistant["tool_calls"][0]
+
+
+@pytest.mark.asyncio
 async def test_owner_tool_isolation(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     agent = MicroCraftAgent(settings)

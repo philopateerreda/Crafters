@@ -35,8 +35,8 @@ Rules:
    - الكتابة على الكيكة إن كانت كيكة مناسبات، أو بدون كتابة (Cake inscription if custom cake)
 6. To place an order:
    - Accept ANY date and time the customer chooses — never reject an order for prep time or oven capacity; always let the owner decide on approval.
-   - Call quote_order (and call it again whenever items, quantities, or delivery change) and share the exact total, deposit, and date/time for confirmation.
-   - When the customer confirms, you MUST call submit_order_for_approval to create the approval request, then include the returned approval_id in your reply. NEVER claim an order was sent to the owner without calling submit_order_for_approval.{active_quote_note}"""
+   - Call quote_order (and call it again whenever items, quantities, or delivery change) and share the exact total, deposit, and date/time for confirmation. Wait for the customer to confirm the quote in a reply BEFORE calling submit_order_for_approval.
+   - Once the customer confirms, you MUST call submit_order_for_approval to create the approval request, then include the returned approval_id in your reply. NEVER claim an order was sent to the owner without calling submit_order_for_approval.{active_quote_note}"""
 
 
 _HALLUCINATED_SUBMIT_RE = re.compile(
@@ -230,6 +230,11 @@ class MicroCraftAgent:
                                     "name": tc.name,
                                     "arguments": json.dumps(tc.arguments, ensure_ascii=False),
                                 },
+                                **(
+                                    {"extra_content": tc.extra_content}
+                                    if tc.extra_content is not None
+                                    else {}
+                                ),
                             }
                             for tc in resp.tool_calls
                         ],

@@ -17,7 +17,7 @@ MicroCraft converts Jordanian/Levantine Arabic or English **voice notes and text
 - **Real External Integrations (Zero Mocks / Zero Fallbacks):**
   1. **Telegram Bot API ([src/telegram.py](src/telegram.py)):** Live long-polling / webhook bot for customer text & voice messages, Owner inline Approve/Reject HITL cards, and Arabic PDF invoice delivery.
   2. **ElevenLabs Scribe v2 ([src/stt.py](src/stt.py)):** Live Arabic/English speech-to-text transcription for Telegram voice notes and Web Console microphone recordings.
-  3. **OpenAI-Compatible LLM ([src/llm.py](src/llm.py)):** Native function calling against a single configured endpoint (no silent failovers or offline mocks).
+  3. **OpenAI-Compatible LLM Chain ([src/llm.py](src/llm.py)):** Native function calling across configured live providers (`Gemini 3.x Flash` → `Groq` → `Codiv`) with automatic `thought_signature` handling and zero offline/mock fallbacks.
 - **Atomic Owner HITL & Verifiable Artifacts ([src/store.py](src/store.py), [src/invoice.py](src/invoice.py)):** Every order or allergy/refund escalation pauses as a pending approval card in SQLite (`approvals`), appearing simultaneously on the Owner's Telegram chat (`✅ اعتماد / ❌ رفض`) and the Web Console (`03 Owner Approval`). Only after explicit Owner approval does Python commit the order, deduct BOM inventory, book the oven slot, render a real Arabic RTL PDF invoice (`data/runtime/invoices/{ORDER_ID}.pdf`), and deliver confirmation + PDF on Telegram.
 
 ---
@@ -25,7 +25,7 @@ MicroCraft converts Jordanian/Levantine Arabic or English **voice notes and text
 ## Prerequisites
 
 - **Python 3.11+**
-- **OpenAI-compatible LLM API key** (e.g., Sandbase `deepseek/deepseek-v4.1-flash`, Codiv `diffusiongemma-26b`, or OpenAI `gpt-4o-mini`)
+- **Live LLM API key(s):** Google Gemini (`GEMINI_API_KEY`: `gemini-3.5-flash-lite`, `gemini-3-flash-preview`) and/or Groq (`GROQ_API_KEY`: `qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`) + optional Codiv backup
 - **Telegram Bot Token** (from `@BotFather` → `/newbot`) and **Owner Telegram Chat ID** (from `@userinfobot`)
 - **ElevenLabs API Key** (free tier works — required for voice note transcription via `scribe_v2`)
 
@@ -60,8 +60,11 @@ cp .env.example .env
 Open `.env` and fill in your credentials (never commit `.env`):
 
 ```ini
-# Live LLM Chain (Groq ultra-fast primary -> optional cross-provider failover; zero offline fallbacks)
-LLM_PRIMARY_PROVIDER=groq
+# Live LLM Chain (Gemini 3.x primary -> Groq -> Codiv failover; zero offline fallbacks)
+LLM_PRIMARY_PROVIDER=gemini
+GEMINI_API_KEY=<your-gemini-api-key>
+GEMINI_MODELS=gemini-3.5-flash-lite,gemini-3-flash-preview
+GEMINI_REASONING_EFFORT=low
 GROQ_API_KEY=<your-groq-api-key>
 GROQ_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b
 CODIV_API_KEY=<optional-backup-provider-key>

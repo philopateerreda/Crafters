@@ -35,9 +35,14 @@ class Settings(BaseSettings):
     llm_base_url: str = Field(default="")
     llm_model: str = Field(default="")
     llm_timeout_sec: float = Field(default=60.0, ge=1.0)
-    llm_primary_provider: str = Field(default="groq")
+    llm_primary_provider: str = Field(default="gemini")
 
     # Live provider chain (ordered by speed & Arabic tool-calling accuracy; zero offline fallbacks)
+    gemini_api_key: str = Field(default="")
+    gemini_base_url: str = Field(default="https://generativelanguage.googleapis.com/v1beta/openai")
+    gemini_models: str = Field(default="gemini-3.5-flash-lite,gemini-3-flash-preview")
+    gemini_reasoning_effort: str = Field(default="low")
+
     groq_api_key: str = Field(default="")
     groq_base_url: str = Field(default="https://api.groq.com/openai/v1")
     groq_models: str = Field(
@@ -97,7 +102,7 @@ class Settings(BaseSettings):
 
         If explicit LLM_BASE_URL + LLM_API_KEY + LLM_MODEL are set, returns only that target.
         Otherwise returns configured live providers prioritized by speed & Arabic accuracy:
-        Groq (qwen3.8-27b -> gpt-oss-120b -> gpt-oss-20b) -> Codiv (diffusiongemma-26b) -> Sandbase.
+        Gemini (3.x Flash) -> Groq (qwen3.8-27b -> gpt-oss-120b -> gpt-oss-20b) -> Codiv -> Sandbase.
         """
         if self.llm_api_key.strip() and self.llm_base_url.strip() and self.llm_model.strip():
             return [
@@ -110,6 +115,15 @@ class Settings(BaseSettings):
             ]
 
         by_provider: dict[str, list[tuple[str, str, str, str]]] = {}
+
+        gemini_key = self.gemini_api_key.strip().strip("<>")
+        if gemini_key:
+            gemini_base = self.gemini_base_url.strip().rstrip("/")
+            by_provider["gemini"] = [
+                ("gemini", gemini_base, gemini_key, m.strip())
+                for m in self.gemini_models.split(",")
+                if m.strip()
+            ]
 
         groq_key = self.groq_api_key.strip().strip("<>")
         if groq_key:
@@ -145,7 +159,7 @@ class Settings(BaseSettings):
             ]
 
         primary = self.llm_primary_provider.strip().lower()
-        order = list(dict.fromkeys([primary, "groq", "codiv", "sandbase"]))
+        order = list(dict.fromkeys([primary, "gemini", "groq", "codiv", "sandbase"]))
         targets: list[tuple[str, str, str, str]] = []
         for prov in order:
             targets.extend(by_provider.get(prov, []))
