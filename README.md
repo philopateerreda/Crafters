@@ -60,10 +60,11 @@ cp .env.example .env
 Open `.env` and fill in your credentials (never commit `.env`):
 
 ```ini
-# Single OpenAI-compatible LLM endpoint (Option A — explicit, works with any provider)
-LLM_BASE_URL=https://api.sandbase.ai/v1
-LLM_API_KEY=<your-llm-api-key>
-LLM_MODEL=deepseek/deepseek-v4.1-flash
+# Live LLM Chain (Groq ultra-fast primary -> optional cross-provider failover; zero offline fallbacks)
+LLM_PRIMARY_PROVIDER=groq
+GROQ_API_KEY=<your-groq-api-key>
+GROQ_MODELS=qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b
+CODIV_API_KEY=<optional-backup-provider-key>
 
 # Voice Speech-to-Text (ElevenLabs Scribe v2)
 ELEVENLABS_API_KEY=<your-elevenlabs-api-key>

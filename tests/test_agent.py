@@ -27,7 +27,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "owner_telegram_chat_id": "",
     }
     defaults.update(overrides)
-    return Settings(**defaults)
+    return Settings(_env_file=None, **defaults)
 
 
 def _scripted_llm(responses: list[dict[str, Any]]) -> httpx.MockTransport:
@@ -265,9 +265,9 @@ async def test_reject_commits_nothing_and_escalation_works(tmp_path: Path) -> No
 @pytest.mark.asyncio
 async def test_strict_errors_no_fallbacks(tmp_path: Path) -> None:
     # Missing LLM credentials -> raises LLMError immediately
-    empty_settings = _make_settings(tmp_path, llm_api_key="", sandbase_api_key="")
+    empty_settings = _make_settings(tmp_path, llm_api_key="", llm_base_url="", llm_model="")
     agent_no_key = MicroCraftAgent(empty_settings)
-    with pytest.raises(LLMError, match="not configured"):
+    with pytest.raises(LLMError, match="No LLM provider configured"):
         await agent_no_key.handle_message(thread_id="t", customer_ref="c", text="مرحبا")
 
     # HTTP 402 from LLM -> raises LLMError immediately (no fallback, no retry)
@@ -355,6 +355,71 @@ async def test_hallucinated_submission_enforces_real_tool_call(tmp_path: Path) -
     assert turn.approval_card is not None
     assert turn.approval_card.approval_id.startswith("ORD-")
     assert len(agent.store.list_pending_approvals()) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_model_failover_chain_and_exhaustion(tmp_path: Path) -> None:
+    chain_settings = Settings(
+        _env_file=None,
+        sqlite_db_path=str(tmp_path / "failover.db"),
+        invoice_output_dir=str(tmp_path / "inv"),
+        llm_primary_provider="groq",
+        groq_api_key="gsk-test",
+        groq_models="qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b",
+        codiv_api_key="codiv-test",
+        codiv_model="diffusiongemma-26b",
+    )
+    assert [(p, m) for p, _, _, m in chain_settings.resolved_llm_targets] == [
+        ("groq", "qwen/qwen3.8-27b"),
+        ("groq", "openai/gpt-oss-120b"),
+        ("groq", "openai/gpt-oss-20b"),
+        ("codiv", "diffusiongemma-26b"),
+    ]
+
+    attempted: list[str] = []
+
+    def failover_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        attempted.append(model)
+        if model == "qwen/qwen3.8-27b":
+            return httpx.Response(429, json={"error": {"message": "rate limit"}})
+        if model == "openai/gpt-oss-120b":
+            return httpx.Response(503, json={"error": {"message": "overloaded"}})
+        if model == "openai/gpt-oss-20b":
+            return httpx.Response(500, json={"error": {"message": "server error"}})
+        # 4th model (Codiv cross-provider) succeeds
+        return httpx.Response(200, json={"model": model, "choices": [{"message": {"content": "أهلاً بك!"}}]})
+
+    agent = MicroCraftAgent(
+        chain_settings,
+        llm=LLMClient(chain_settings, transport=httpx.MockTransport(failover_handler)),
+    )
+    turn = await agent.handle_message(thread_id="t-fo", customer_ref="c-fo", text="مرحبا")
+    assert attempted == [
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "diffusiongemma-26b",
+    ]
+    assert turn.model_used == "codiv:diffusiongemma-26b"
+    assert turn.reply == "أهلاً بك!"
+
+    # When ALL models fail -> explicit LLMError listing every failure (zero offline fallback)
+    all_fail = MicroCraftAgent(
+        chain_settings,
+        llm=LLMClient(
+            chain_settings,
+            transport=httpx.MockTransport(lambda req: httpx.Response(503, text="down")),
+        ),
+    )
+    with pytest.raises(LLMError, match="All live LLM models failed") as exc_info:
+        await all_fail.handle_message(thread_id="t-allfail", customer_ref="c", text="مرحبا")
+    err_txt = str(exc_info.value)
+    assert "qwen/qwen3.8-27b" in err_txt
+    assert "openai/gpt-oss-120b" in err_txt
+    assert "openai/gpt-oss-20b" in err_txt
+    assert "diffusiongemma-26b" in err_txt
 
 
 @pytest.mark.asyncio

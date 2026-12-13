@@ -28,7 +28,7 @@ def _tg_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "owner_telegram_chat_id": "999000",
     }
     defaults.update(overrides)
-    return Settings(**defaults)
+    return Settings(_env_file=None, **defaults)
 
 
 @pytest.mark.asyncio

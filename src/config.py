@@ -30,14 +30,25 @@ class Settings(BaseSettings):
     recipes_bom_path: str = Field(default="data/recipes_bom.json")
     delivery_zones_path: str = Field(default="data/delivery_zones.json")
 
-    # Single OpenAI-compatible LLM (explicit LLM_* overrides single provider config)
+    # Single explicit OpenAI-compatible override (optional; bypasses provider chain when all 3 set)
     llm_api_key: str = Field(default="")
     llm_base_url: str = Field(default="")
     llm_model: str = Field(default="")
-    llm_timeout_sec: float = Field(default=25.0, ge=1.0)
-    llm_primary_provider: str = Field(default="sandbase")
+    llm_timeout_sec: float = Field(default=60.0, ge=1.0)
+    llm_primary_provider: str = Field(default="groq")
 
-    # Provider-specific env aliases (resolved strictly for llm_primary_provider; no failover)
+    # Live provider chain (ordered by speed & Arabic tool-calling accuracy; zero offline fallbacks)
+    groq_api_key: str = Field(default="")
+    groq_base_url: str = Field(default="https://api.groq.com/openai/v1")
+    groq_models: str = Field(
+        default="qwen/qwen3.8-27b,openai/gpt-oss-120b,openai/gpt-oss-20b"
+    )
+
+    codiv_api_key: str = Field(default="")
+    openjev_api_key: str = Field(default="")
+    codiv_base_url: str = Field(default="https://api.codiv.ai/v1")
+    codiv_model: str = Field(default="diffusiongemma-26b")
+
     sandbase_api_key: str = Field(default="")
     sandbase_base_url: str = Field(default="https://api.sandbase.ai/v1")
     sandbase_model: str = Field(default="deepseek/deepseek-v4.1-flash")
@@ -48,11 +59,6 @@ class Settings(BaseSettings):
 
     openai_api_key: str = Field(default="")
     openai_model: str = Field(default="gpt-4o-mini")
-
-    cloudflare_account_id: str = Field(default="")
-    cloudflare_api_token: str = Field(default="")
-    cloudflare_model: str = Field(default="@cf/openai/gpt-oss-120b")
-    cloudflare_base_url: str = Field(default="https://api.cloudflare.com/client/v4")
 
     # Single STT provider (ElevenLabs Scribe v2; no fallback)
     elevenlabs_api_key: str = Field(default="")
@@ -86,44 +92,73 @@ class Settings(BaseSettings):
         return self.resolve_path(self.invoice_output_dir)
 
     @property
-    def resolved_llm(self) -> tuple[str, str, str]:
-        """Return (base_url, api_key, model) for the single active LLM provider."""
+    def resolved_llm_targets(self) -> list[tuple[str, str, str, str]]:
+        """Return ordered live (provider, base_url, api_key, model) targets.
+
+        If explicit LLM_BASE_URL + LLM_API_KEY + LLM_MODEL are set, returns only that target.
+        Otherwise returns configured live providers prioritized by speed & Arabic accuracy:
+        Groq (qwen3.8-27b -> gpt-oss-120b -> gpt-oss-20b) -> Codiv (diffusiongemma-26b) -> Sandbase.
+        """
         if self.llm_api_key.strip() and self.llm_base_url.strip() and self.llm_model.strip():
-            return (
-                self.llm_base_url.strip().rstrip("/"),
-                self.llm_api_key.strip(),
-                self.llm_model.strip(),
-            )
+            return [
+                (
+                    "custom",
+                    self.llm_base_url.strip().rstrip("/"),
+                    self.llm_api_key.strip(),
+                    self.llm_model.strip(),
+                )
+            ]
 
-        provider = self.llm_primary_provider.strip().lower()
-        if provider == "sandbase":
-            return (
-                self.sandbase_base_url.strip().rstrip("/"),
-                self.sandbase_api_key.strip().strip("<>"),
-                self.sandbase_model.strip(),
-            )
-        if provider == "coarena":
-            return (
-                self.coarena_base_url.strip().rstrip("/"),
-                self.coarena_api_key.strip().strip("<>"),
-                self.coarena_model.strip(),
-            )
-        if provider == "openai":
-            return (
-                "https://api.openai.com/v1",
-                self.openai_api_key.strip(),
-                self.openai_model.strip(),
-            )
-        if provider == "cloudflare":
-            acc = self.cloudflare_account_id.strip()
-            base = f"{self.cloudflare_base_url.strip().rstrip('/')}/accounts/{acc}/ai/v1" if acc else ""
-            return (base, self.cloudflare_api_token.strip(), self.cloudflare_model.strip())
+        by_provider: dict[str, list[tuple[str, str, str, str]]] = {}
 
-        return (
-            self.llm_base_url.strip().rstrip("/"),
-            self.llm_api_key.strip(),
-            self.llm_model.strip(),
-        )
+        groq_key = self.groq_api_key.strip().strip("<>")
+        if groq_key:
+            groq_base = self.groq_base_url.strip().rstrip("/")
+            by_provider["groq"] = [
+                ("groq", groq_base, groq_key, m.strip())
+                for m in self.groq_models.split(",")
+                if m.strip()
+            ]
+
+        codiv_key = (self.codiv_api_key or self.openjev_api_key).strip().strip("<>")
+        if codiv_key and self.codiv_model.strip():
+            by_provider["codiv"] = [
+                ("codiv", self.codiv_base_url.strip().rstrip("/"), codiv_key, self.codiv_model.strip())
+            ]
+
+        sb_key = self.sandbase_api_key.strip().strip("<>")
+        if sb_key and self.sandbase_model.strip():
+            by_provider["sandbase"] = [
+                ("sandbase", self.sandbase_base_url.strip().rstrip("/"), sb_key, self.sandbase_model.strip())
+            ]
+
+        coa_key = self.coarena_api_key.strip().strip("<>")
+        if coa_key and self.coarena_model.strip():
+            by_provider["coarena"] = [
+                ("coarena", self.coarena_base_url.strip().rstrip("/"), coa_key, self.coarena_model.strip())
+            ]
+
+        oa_key = self.openai_api_key.strip().strip("<>")
+        if oa_key and self.openai_model.strip():
+            by_provider["openai"] = [
+                ("openai", "https://api.openai.com/v1", oa_key, self.openai_model.strip())
+            ]
+
+        primary = self.llm_primary_provider.strip().lower()
+        order = list(dict.fromkeys([primary, "groq", "codiv", "sandbase"]))
+        targets: list[tuple[str, str, str, str]] = []
+        for prov in order:
+            targets.extend(by_provider.get(prov, []))
+        return targets
+
+    @property
+    def resolved_llm(self) -> tuple[str, str, str]:
+        """Return primary (base_url, api_key, model) tuple (or empty strings if unconfigured)."""
+        targets = self.resolved_llm_targets
+        if not targets:
+            return ("", "", "")
+        _, base_url, api_key, model = targets[0]
+        return (base_url, api_key, model)
 
     def ensure_runtime_dirs(self) -> None:
         self.sqlite_db_file.parent.mkdir(parents=True, exist_ok=True)

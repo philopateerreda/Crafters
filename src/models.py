@@ -122,4 +122,5 @@ class TurnResult(BaseModel):
     approval_card: ApprovalCard | None = None
     quote: dict[str, Any] | None = None
     transcript: str | None = None
+    model_used: str = ""
     latency_ms: float = 0.0

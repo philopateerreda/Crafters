@@ -14,6 +14,7 @@ from src.config import Settings
 
 def _api_settings(tmp_path: Path) -> Settings:
     return Settings(
+        _env_file=None,
         sqlite_db_path=str(tmp_path / "api.db"),
         invoice_output_dir=str(tmp_path / "invoices"),
         llm_api_key="test-key",

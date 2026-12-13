@@ -109,11 +109,12 @@ def create_app(
     @application.get("/health")
     async def health(request: Request) -> dict[str, Any]:
         agent = _agent(request)
-        base_url, api_key, model = settings.resolved_llm
+        targets = settings.resolved_llm_targets
         return {
             "status": "ok",
-            "llm_configured": bool(base_url and api_key and model),
-            "llm_model": model,
+            "llm_configured": bool(targets),
+            "llm_model": targets[0][3] if targets else "",
+            "llm_models": [f"{p}:{m}" for p, _, _, m in targets],
             "telegram_configured": bool(settings.telegram_bot_token.strip()),
             "pending_approvals": len(agent.store.list_pending_approvals()),
         }

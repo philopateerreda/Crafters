@@ -93,7 +93,8 @@
   }
 
   function renderTurn(data) {
-    els.latencyBadge.textContent = `${Math.round(Number(data.latency_ms || 0))} ms`;
+    const ms = `${Math.round(Number(data.latency_ms || 0))} ms`;
+    els.latencyBadge.textContent = data.model_used ? `${data.model_used} · ${ms}` : ms;
 
     const calls = data.tool_calls || [];
     if (calls.length) {

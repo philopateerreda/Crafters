@@ -243,6 +243,21 @@ class BakeryTools:
         if not items:
             cats = sorted({i.category for i in self.catalog.items})
             return {"found": False, "message": f"No items matched '{query}'.", "categories": cats}
+        if not query or len(items) > 10:
+            return {
+                "found": True,
+                "count": len(items),
+                "items": [
+                    {
+                        "item_id": i.item_id,
+                        "name_ar": i.name_ar,
+                        "category": i.category,
+                        "price_jod": i.price_jod,
+                        "is_custom_cake": i.is_custom_cake,
+                    }
+                    for i in items
+                ],
+            }
         return {
             "found": True,
             "count": len(items),
@@ -254,7 +269,6 @@ class BakeryTools:
                     "category": i.category,
                     "price_jod": i.price_jod,
                     "unit": i.unit,
-                    "prep_hours": i.prep_hours,
                     "is_custom_cake": i.is_custom_cake,
                     "allergens": i.contains_allergens,
                 }

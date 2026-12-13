@@ -1,8 +1,9 @@
-"""Strict OpenAI-compatible Chat Completions client with native tool calling (zero fallbacks)."""
+"""OpenAI-compatible Chat Completions client with live multi-model failover (zero offline fallbacks)."""
 
 from __future__ import annotations
 
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -11,11 +12,12 @@ import httpx
 
 from src.config import Settings
 
+logger = logging.getLogger(__name__)
 _THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
 
 
 class LLMError(RuntimeError):
-    """Raised on any LLM configuration, network, HTTP, or malformed response failure."""
+    """Raised when no live LLM target succeeds (never falls back to offline/mock output)."""
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,7 @@ class ChatResponse:
     content: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     model: str = ""
+    provider: str = ""
 
 
 def _strip_think(text: str) -> str:
@@ -37,7 +40,7 @@ def _strip_think(text: str) -> str:
 
 
 class LLMClient:
-    """Single-provider OpenAI-compatible chat client — fails loudly with zero fallbacks."""
+    """Ordered live OpenAI-compatible client (Groq primary -> failover models; zero offline fallbacks)."""
 
     def __init__(
         self,
@@ -47,24 +50,19 @@ class LLMClient:
         self.settings = settings
         self._transport = transport
 
-    def _endpoint_and_creds(self) -> tuple[str, str, str]:
-        base_url, api_key, model = self.settings.resolved_llm
-        if not base_url or not api_key or not model:
-            raise LLMError(
-                "LLM is not configured. Set LLM_BASE_URL, LLM_API_KEY, and LLM_MODEL "
-                f"(or credentials for LLM_PRIMARY_PROVIDER={self.settings.llm_primary_provider!r}) in .env."
-            )
-        return f"{base_url}/chat/completions", api_key, model
-
-    async def chat(
+    async def _call_target(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
         *,
-        tool_choice: str | dict[str, Any] = "auto",
-        temperature: float = 0.2,
+        provider: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        tool_choice: str | dict[str, Any],
+        temperature: float,
     ) -> ChatResponse:
-        endpoint, api_key, model = self._endpoint_and_creds()
+        endpoint = f"{base_url}/chat/completions"
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -89,24 +87,25 @@ class LLMClient:
                     json=payload,
                 )
         except httpx.HTTPError as exc:
-            raise LLMError(f"LLM transport error: {exc}") from exc
+            detail = str(exc).strip() or f"timed out after {self.settings.llm_timeout_sec:g}s"
+            raise LLMError(f"{provider}:{model} transport error ({type(exc).__name__}): {detail}") from exc
 
         if resp.status_code >= 400:
-            detail = resp.text.replace(api_key, "[REDACTED]")[:300]
-            raise LLMError(f"LLM API error (HTTP {resp.status_code}): {detail}")
+            detail = resp.text.replace(api_key, "[REDACTED]")[:260]
+            raise LLMError(f"{provider}:{model} HTTP {resp.status_code}: {detail}")
 
         try:
             data = resp.json()
         except ValueError as exc:
-            raise LLMError(f"LLM returned non-JSON response: {resp.text[:200]}") from exc
+            raise LLMError(f"{provider}:{model} returned non-JSON: {resp.text[:180]}") from exc
 
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
-            raise LLMError(f"LLM response missing choices: {str(data)[:200]}")
+            raise LLMError(f"{provider}:{model} missing choices: {str(data)[:180]}")
 
         msg = choices[0].get("message")
         if not isinstance(msg, dict):
-            raise LLMError("LLM response missing message object")
+            raise LLMError(f"{provider}:{model} missing message object")
 
         raw_content = msg.get("content")
         if isinstance(raw_content, list):
@@ -123,7 +122,7 @@ class LLMClient:
             fn = tc.get("function") or {}
             name = str(fn.get("name") or "").strip()
             if not name:
-                raise LLMError("LLM returned a tool call without a function name")
+                raise LLMError(f"{provider}:{model} returned tool call without function name")
             raw_args = fn.get("arguments", "{}")
             if isinstance(raw_args, dict):
                 args = raw_args
@@ -131,9 +130,9 @@ class LLMClient:
                 try:
                     loaded = json.loads(str(raw_args or "{}"))
                 except json.JSONDecodeError as exc:
-                    raise LLMError(f"LLM returned invalid JSON args for tool {name}: {exc}") from exc
+                    raise LLMError(f"{provider}:{model} invalid JSON args for {name}: {exc}") from exc
                 if not isinstance(loaded, dict):
-                    raise LLMError(f"LLM tool args for {name} must be a JSON object")
+                    raise LLMError(f"{provider}:{model} tool args for {name} must be a JSON object")
                 args = loaded
             parsed_calls.append(
                 ToolCall(
@@ -144,10 +143,48 @@ class LLMClient:
             )
 
         if not content and not parsed_calls:
-            raise LLMError("LLM returned an empty message with no tool calls")
+            raise LLMError(f"{provider}:{model} returned empty message with no tool calls")
 
         return ChatResponse(
             content=content,
             tool_calls=parsed_calls,
             model=str(data.get("model") or model),
+            provider=provider,
         )
+
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        tool_choice: str | dict[str, Any] = "auto",
+        temperature: float = 0.2,
+    ) -> ChatResponse:
+        targets = self.settings.resolved_llm_targets
+        if not targets:
+            raise LLMError(
+                "No LLM provider configured. Set GROQ_API_KEY (recommended) or "
+                "LLM_BASE_URL/LLM_API_KEY/LLM_MODEL in .env."
+            )
+
+        errors: list[str] = []
+        for provider, base_url, api_key, model in targets:
+            try:
+                return await self._call_target(
+                    provider=provider,
+                    base_url=base_url,
+                    api_key=api_key,
+                    model=model,
+                    messages=messages,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    temperature=temperature,
+                )
+            except LLMError as exc:
+                errors.append(str(exc))
+                if len(targets) > 1:
+                    logger.warning("LLM failover: %s", exc)
+
+        if len(errors) == 1:
+            raise LLMError(f"LLM API error: {errors[0]}")
+        raise LLMError("All live LLM models failed: " + " | ".join(errors))
